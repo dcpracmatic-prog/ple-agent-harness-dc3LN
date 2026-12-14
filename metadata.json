@@ -1,0 +1,6 @@
+{
+  "name": "PLE Agent Harness Starter",
+  "description": "Reproducible Python WebSocket Agent Harness starter codebase for Google PLE.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
