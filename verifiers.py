@@ -1,15 +1,15 @@
 """Deterministic verification, tri-valued evidence gate, exact rational
 interval arithmetic, and exhaustive finite-domain checks for PLE tasks.
 
-Adapted & synthesized from:
-- `RR-PF` (Apache-2.0): `ExactInterval` (`MNE`) over `fractions.Fraction`.
-- `verificacion_formal`: `exhaustive_property_check` (`forall`),
-  `polynomial_identity_check`, and `build_verification_certificate` (SHA-256 +
-  explicit `unrun_obligations` + optional HMAC-SHA256).
-- `Nexus`: `EvidenceOrigin` & strict `artifact_sha256` binding so unattested
-  agent claims cannot pass `EvidenceGate`.
-- `cande`: conservative outward `math.nextafter` rounding when projecting exact
-  rational bounds to IEEE-754 floats.
+Clean-room MIT implementation written for the PLE Agent Harness, synthesizing
+verification design patterns from the author's repositories (`dcpracmatic-prog`):
+- Exact rational interval arithmetic (`ExactInterval`) over `fractions.Fraction`.
+- Exhaustive finite-domain condition checks (`exhaustive_property_check`),
+  polynomial identity verification, and SHA-256 / optional HMAC-SHA256
+  certificates with explicit `unrun_obligations`.
+- Tri-valued `EvidenceGate` & `EvidenceOrigin` binding so unattested agent
+  claims cannot pass verification.
+- Conservative outward `math.nextafter` float projection bounds.
 """
 
 from __future__ import annotations

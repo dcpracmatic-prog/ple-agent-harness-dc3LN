@@ -1,94 +1,23 @@
-# ==============================================================================
-# Google — Agent Harness on Physical-Engineering's Last Exam (PLE)
-# Archivo de configuración reproducible para evaluación y estudios de ablación.
-#
-# IMPORTANTE:
-# - No incluyas secretos ni API keys en este archivo.
-# - Las credenciales se inyectan vía variables de entorno en tiempo de ejecución
-#   (por el proxy del evaluador en competencia o .env local en desarrollo).
-# ==============================================================================
+# Official PLE submission specification (`kit/spec.py`).
+# Only top-level keys `name`, `model_api`, `model_base_url`, `install`, `serve`, `env` are valid.
+# All `env` values must be quoted single-line strings without secrets.
 
-submission:
-  name: "ple-evidence-harness"
-  version: "0.2.0"
-  license: "MIT"
-  # Etiqueta de experimento para trazabilidad en telemetry.py y el Writeup.
-  ablation_tag: "baseline_evidence_gate"
-
-server:
-  host: "0.0.0.0"
-  # $PORT tiene prioridad si está definido en el entorno del contenedor.
-  port: 8080
-  # Máximo de tareas concurrentes permitidas por especificación PLE (<= 8).
-  max_concurrent_tasks: 8
-  # Cola acotada para ráfagas temporales; si se excede, responde error limpio.
-  queue_excess_tasks: true
-  max_message_bytes: 33554432  # 32 MiB por trama WebSocket (soporta payloads base64)
-  startup_timeout_sec: 120
-
-model:
-  # ----------------------------------------------------------------------------
-  # Evaluación final (modelos patrocinados vía proxy del evaluador PLE):
-  # Usa el identificador patrocinado provisto por el kit de competencia, p. ej.:
-  #   model_api: "google-cloud/gemini-2.5-pro"
-  #   model_api: "google-cloud/gemini-2.5-flash"
-  #
-  # Desarrollo / Ablaciones locales (sobre las 29 tareas públicas):
-  # Puedes sobreescribir con MODEL_API en entorno o cambiar aquí, p. ej.:
-  #   provider: "openai_compatible" | "google_genai" | "evaluator_proxy"
-  # ----------------------------------------------------------------------------
-  model_api: "google-cloud/gemini-2.5-pro"
-  provider: "evaluator_proxy"
-  api_base_env: "MODEL_API_BASE"
-  api_key_env: "MODEL_API_KEY"
-  temperature: 0.1
-  max_output_tokens: 8192
-  request_timeout_sec: 180
-  max_retries: 4
-  cost_per_1m_input_usd: 1.25
-  cost_per_1m_output_usd: 10.00
-
-agent:
-  max_iterations: 48
-  max_tool_calls: 120
-  token_budget: 600000
-  # Límite máximo por tarea: 6 horas = 21600s.
-  task_timeout_sec: 21600
-  # Margen reservado para verificación final, limpieza y emisión garantizada de `done`.
-  cleanup_margin_sec: 60
-  allow_external_network: false
-  command_timeout_sec: 120
-  max_command_output_chars: 16000
-  max_file_read_bytes: 2097152  # 2 MiB por lectura de herramienta
-  # Palancas de ablación para resiliencia en horizonte largo (Google-Q-cvcc):
-  enable_observability_nudges: true
-  enable_verified_checkpoints: true
-  error_rate_window: 12
-  error_rate_threshold: 0.5
-
-verification:
-  # Palanca de ablación: comparar harness con compuerta de evidencia vs. sin ella.
-  enabled: true
-  require_evidence_gate: true
-  max_repair_rounds: 3
-  run_dimensional_checks: true
-  run_syntax_and_schema_checks: true
-  # Cálculo racional exacto e intervalos certificados (adaptado de RR-PF):
-  enable_exact_intervals: true
-
-telemetry:
-  enabled: true
-  artifacts_dir: "artifacts/telemetry"
-  save_per_task_summary: true
-  save_event_stream: true
-
-csg:
-  # Gobernanza CSG (dcpracmatic-prog/CSG): versiones, ramas, comité y autoría.
-  enabled: true
-  # Exige aprobación de segundo rol (solver + verifier) para promover ramas a `main`.
-  require_committee_approval: true
-  # Protección Conatus: tras N fallos consecutivos en una rama entra en enfriamiento recuperable.
-  conatus_rupture_threshold: 4
-  conatus_hardening_factor: 1.6
-  conatus_cooldown_ms: 15000
-
+name: ple-evidence-harness
+model_api: google-cloud/gemini-4-hydrogen
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  PLE_ABLATION_TAG: "baseline_evidence_gate"
+  PLE_VERIFICATION_ENABLED: "true"
+  PLE_EVIDENCE_GATE: "true"
+  PLE_CSG_ENABLED: "true"
+  PLE_CSG_COMMITTEE: "true"
+  PLE_OBSERVABILITY_NUDGES: "true"
+  PLE_VERIFIED_CHECKPOINTS: "true"
+  PLE_TELEMETRY_ENABLED: "true"
+  PLE_TELEMETRY_DIR: "/tmp/ple_telemetry"
+  COMPACT_AT_TOKENS: "150000"
+  MAX_OUTPUT_TOKENS: "32000"
+  REASONING_EFFORT: "high"

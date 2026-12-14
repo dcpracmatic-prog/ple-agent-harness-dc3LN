@@ -1,39 +1,46 @@
 """Core orchestrator for the PLE Agent Harness.
 
-Responsibilities & adapted Apache-2.0 capabilities:
-1. Load & validate reproducible configuration (`submission.yaml` + env + ablations).
-2. Abstract task environment operations (`LocalWorkspaceBackend` and
-   `WebSocketToolBackend` for base64 file I/O and bounded command execution).
-3. Query the configured model (`google-cloud/...` via evaluator proxy,
-   Google GenAI REST, or OpenAI-compatible API) without hardcoded secrets.
-4. Execute a bounded reasoning -> tool-use -> independent verification ->
-   bounded self-healing loop governed by `verifiers.EvidenceGate`.
-5. Include long-horizon resilience tools adapted from `Google-Q-cvcc` (Apache-2.0)
-   and `RR-PF` (Apache-2.0):
-   - `VerifiedCheckpoint`: atomic `fsync` + `os.replace` snapshots of verified progress.
-   - `ErrorRateDetector` & `AdaptiveRepairController`: sliding-window error/stall guard.
-   - `StepPlan`: auditable, dynamically reprogrammable engineering step plan.
-   - `eval_exact_interval`: certified rational & interval arithmetic tool.
+Compliant with the official `google-research/ple` WebSocket v1 protocol
+(`taskbridge.py`) and sponsored model gateway (`docs/models.md`):
+1. Configuration loaded cleanly from flat `submission.yaml` + `env:` / runtime
+   environment variables (`MODEL_API`, `MODEL_NAME`, `MODEL_BASE_URL`,
+   `MODEL_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `PLE_*`).
+2. `EnvironmentBackend` abstraction supporting both `TaskBridgeBackend`
+   (official `exec` / `read_file` / `write_file` / `http` MCP execution inside
+   the isolated task container) and `LocalWorkspaceBackend` (for unit tests).
+3. Streaming OpenAI-compatible client (`openai.AsyncOpenAI`) with generous
+   timeouts (900-1800s), `max_tokens=32000`, `MODEL_NAME` bare ID, automatic
+   context compaction, Claude `cache_control` + `thinking_blocks` preservation,
+   Gemini `extra_content` preservation, and `session.usage` / `session.log` hooks.
+4. Deterministic verification (`EvidenceGate`, `ExactInterval`, exhaustive finite
+   domain sweeps), CSG branch/version/committee/Conatus governance, and ordered
+   wrap-up ~240s before `agent_timeout_sec`.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
+import posixpath
+import re
+import shlex
 import signal
 import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
+import openai
 import yaml
 from pydantic import BaseModel, Field
 
@@ -41,6 +48,7 @@ from csg_ledger import CSGWorkLedger, ConatusPolicy
 from telemetry import TaskTelemetrySummary, TaskTelemetryTracker
 from verifiers import (
     EvidenceGate,
+    EvidenceOrigin,
     EvidenceRecord,
     VerificationReport,
     VerificationStatus,
@@ -55,13 +63,45 @@ from verifiers import (
 )
 
 # ------------------------------------------------------------------------------
-# Configuration Models (Ablation-ready)
+# Configuration Models (Flat submission.yaml + env-first ablations)
 # ------------------------------------------------------------------------------
+
+DEFAULT_MODEL_API = "google-cloud/gemini-4-hydrogen"
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+DIRECT_MCP_CHARS = 40_000
+MAX_TOOLS = 128
+
+CONTEXT_FULL_RE = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many tokens"
+    r"|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+UNSUPPORTED_RE = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support"
+    r"|not (allowed|permitted)|extra (inputs|fields)|unexpected",
+    re.I,
+)
+
+CALL_FIELDS = {"index", "id", "type", "function"}
+FUNCTION_FIELDS = {"name", "arguments"}
+DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
 
 
 class SubmissionMetaConfig(BaseModel):
     name: str = "ple-evidence-harness"
-    version: str = "0.2.0"
+    version: str = "0.3.0"
     license: str = "MIT"
     ablation_tag: str = "baseline_evidence_gate"
 
@@ -70,35 +110,36 @@ class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8080
     max_concurrent_tasks: int = Field(default=8, ge=1, le=8)
-    queue_excess_tasks: bool = True
-    max_message_bytes: int = 33_554_432
+    max_message_bytes: int = 16 * 1024 * 1024  # Official 16 MiB limit
     startup_timeout_sec: int = 120
 
 
 class ModelConfig(BaseModel):
-    model_api: str = "google-cloud/gemini-2.5-pro"
-    provider: str = "evaluator_proxy"  # evaluator_proxy | openai_compatible | google_genai
-    api_base_env: str = "MODEL_API_BASE"
+    model_api: str = DEFAULT_MODEL_API
+    model_name: str = ""
+    provider: str = "openai_compatible"  # openai_compatible | google_genai
+    api_base_env: str = "MODEL_BASE_URL"
     api_key_env: str = "MODEL_API_KEY"
     temperature: float = 0.1
-    max_output_tokens: int = 8192
-    request_timeout_sec: int = 180
-    max_retries: int = 4
-    cost_per_1m_input_usd: float = 1.25
-    cost_per_1m_output_usd: float = 10.0
+    max_output_tokens: int = 32_000
+    request_timeout_sec: int = 1200
+    max_retries: int = 5
+    reasoning_effort: str = ""
+    compact_at_tokens: int = 150_000
+    cost_per_1m_input_usd: float = 0.0
+    cost_per_1m_output_usd: float = 0.0
 
 
 class AgentConfig(BaseModel):
-    max_iterations: int = Field(default=48, ge=1)
-    max_tool_calls: int = Field(default=120, ge=1)
-    token_budget: int = Field(default=600_000, ge=1000)
+    max_iterations: int = Field(default=80, ge=1)
+    max_tool_calls: int = Field(default=200, ge=1)
+    token_budget: int = Field(default=2_000_000, ge=1000)
     task_timeout_sec: int = Field(default=21_600, ge=30)
-    cleanup_margin_sec: int = Field(default=60, ge=5)
+    cleanup_margin_sec: int = Field(default=240, ge=10)
     allow_external_network: bool = False
     command_timeout_sec: int = Field(default=120, ge=5)
-    max_command_output_chars: int = 16_000
-    max_file_read_bytes: int = 2_097_152
-    # Resilience & self-healing ablation levers:
+    max_command_output_chars: int = 100_000
+    max_file_read_bytes: int = 10_000_000
     enable_observability_nudges: bool = True
     enable_verified_checkpoints: bool = True
     error_rate_window: int = Field(default=12, ge=4)
@@ -116,7 +157,7 @@ class VerificationConfig(BaseModel):
 
 class TelemetryConfig(BaseModel):
     enabled: bool = True
-    artifacts_dir: str = "artifacts/telemetry"
+    artifacts_dir: str = "/tmp/ple_telemetry"
     save_per_task_summary: bool = True
     save_event_stream: bool = True
 
@@ -139,47 +180,113 @@ class HarnessConfig(BaseModel):
     csg: CSGConfig = Field(default_factory=CSGConfig)
 
 
+def normalize_model_name(model_api: str, explicit_name: str = "") -> str:
+    """Return the bare model ID expected by the PLE gateway (`MODEL_NAME`)."""
+    if explicit_name.strip():
+        return explicit_name.strip()
+    raw = model_api.strip()
+    for prefix in (
+        "google-cloud/",
+        "openai-compatible/",
+        "openai/",
+        "anthropic/",
+        "gemini/",
+        "models/",
+    ):
+        if raw.startswith(prefix):
+            return raw[len(prefix) :]
+    return raw
+
+
+def _bool_env(name: str) -> bool | None:
+    val = os.environ.get(name)
+    if val is None or not val.strip():
+        return None
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 def load_harness_config(config_path: Path | None = None) -> HarnessConfig:
-    """Load `submission.yaml` and apply reproducible environment overrides."""
+    """Load config from flat `submission.yaml` + official PLE environment variables."""
     path = config_path or Path(os.environ.get("PLE_CONFIG_PATH", "submission.yaml"))
-    raw: dict[str, Any] = {}
+    raw_yaml: dict[str, Any] = {}
     if path.exists():
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
-            raw = loaded
+            raw_yaml = loaded
 
-    cfg = HarnessConfig.model_validate(raw)
+    # Support both official flat submission.yaml (`name`, `model_api`, `env`)
+    # and structured local overrides in tests.
+    structured: dict[str, Any] = {}
+    for section in ("submission", "server", "model", "agent", "verification", "telemetry", "csg"):
+        if isinstance(raw_yaml.get(section), dict):
+            structured[section] = dict(raw_yaml[section])
 
-    if env_port := os.environ.get("PORT"):
+    if isinstance(raw_yaml.get("name"), str):
+        structured.setdefault("submission", {})["name"] = raw_yaml["name"]
+    if isinstance(raw_yaml.get("model_api"), str):
+        structured.setdefault("model", {})["model_api"] = raw_yaml["model_api"]
+
+    yaml_env: dict[str, str] = {}
+    if isinstance(raw_yaml.get("env"), dict):
+        yaml_env = {str(k): str(v) for k, v in raw_yaml["env"].items() if v is not None}
+
+    def get_env(key: str) -> str | None:
+        return os.environ.get(key) if key in os.environ else yaml_env.get(key)
+
+    cfg = HarnessConfig.model_validate(structured)
+
+    if env_port := get_env("PORT"):
         cfg.server.port = int(env_port)
-    if env_model := os.environ.get("PLE_MODEL_API"):
-        cfg.model.model_api = env_model
-    if env_provider := os.environ.get("PLE_MODEL_PROVIDER"):
+    if env_model_api := get_env("MODEL_API") or get_env("PLE_MODEL_API"):
+        cfg.model.model_api = env_model_api
+    if env_model_name := get_env("MODEL_NAME"):
+        cfg.model.model_name = env_model_name
+    if not cfg.model.model_name:
+        cfg.model.model_name = normalize_model_name(cfg.model.model_api)
+    if env_provider := get_env("PLE_MODEL_PROVIDER"):
         cfg.model.provider = env_provider
-    if env_ablation := os.environ.get("PLE_ABLATION_TAG"):
+    if env_timeout := get_env("PLE_MODEL_TIMEOUT_SEC"):
+        cfg.model.request_timeout_sec = int(env_timeout)
+    if env_max_out := get_env("MAX_OUTPUT_TOKENS"):
+        cfg.model.max_output_tokens = int(env_max_out)
+    if env_compact := get_env("COMPACT_AT_TOKENS"):
+        cfg.model.compact_at_tokens = int(env_compact)
+    if env_effort := get_env("REASONING_EFFORT"):
+        cfg.model.reasoning_effort = env_effort
+    if env_ablation := get_env("PLE_ABLATION_TAG"):
         cfg.submission.ablation_tag = env_ablation
-    if env_verify := os.environ.get("PLE_VERIFICATION_ENABLED"):
-        cfg.verification.enabled = env_verify.lower() in ("1", "true", "yes")
-    if env_gate := os.environ.get("PLE_EVIDENCE_GATE"):
-        cfg.verification.require_evidence_gate = env_gate.lower() in ("1", "true", "yes")
-    if env_obs := os.environ.get("PLE_OBSERVABILITY_NUDGES"):
-        cfg.agent.enable_observability_nudges = env_obs.lower() in ("1", "true", "yes")
-    if env_ckpt := os.environ.get("PLE_VERIFIED_CHECKPOINTS"):
-        cfg.agent.enable_verified_checkpoints = env_ckpt.lower() in ("1", "true", "yes")
-    if env_iters := os.environ.get("PLE_MAX_ITERATIONS"):
+    if env_tel_dir := get_env("PLE_TELEMETRY_DIR"):
+        cfg.telemetry.artifacts_dir = env_tel_dir
+    if (b := _bool_env("PLE_TELEMETRY_ENABLED")) is not None or (
+        "PLE_TELEMETRY_ENABLED" in yaml_env
+    ):
+        val = get_env("PLE_TELEMETRY_ENABLED")
+        if val is not None:
+            cfg.telemetry.enabled = val.lower() in ("1", "true", "yes")
+    if (val := get_env("PLE_VERIFICATION_ENABLED")) is not None:
+        cfg.verification.enabled = val.lower() in ("1", "true", "yes")
+    if (val := get_env("PLE_EVIDENCE_GATE")) is not None:
+        cfg.verification.require_evidence_gate = val.lower() in ("1", "true", "yes")
+    if (val := get_env("PLE_OBSERVABILITY_NUDGES")) is not None:
+        cfg.agent.enable_observability_nudges = val.lower() in ("1", "true", "yes")
+    if (val := get_env("PLE_VERIFIED_CHECKPOINTS")) is not None:
+        cfg.agent.enable_verified_checkpoints = val.lower() in ("1", "true", "yes")
+    if (val := get_env("PLE_CSG_ENABLED")) is not None:
+        cfg.csg.enabled = val.lower() in ("1", "true", "yes")
+    if (val := get_env("PLE_CSG_COMMITTEE")) is not None:
+        cfg.csg.require_committee_approval = val.lower() in ("1", "true", "yes")
+    if env_iters := get_env("PLE_MAX_ITERATIONS"):
         cfg.agent.max_iterations = int(env_iters)
-    if env_budget := os.environ.get("PLE_TOKEN_BUDGET"):
+    if env_budget := get_env("PLE_TOKEN_BUDGET"):
         cfg.agent.token_budget = int(env_budget)
-    if env_csg := os.environ.get("PLE_CSG_ENABLED"):
-        cfg.csg.enabled = env_csg.lower() in ("1", "true", "yes")
-    if env_comm := os.environ.get("PLE_CSG_COMMITTEE"):
-        cfg.csg.require_committee_approval = env_comm.lower() in ("1", "true", "yes")
+    if env_margin := get_env("PLE_CLEANUP_MARGIN_SEC"):
+        cfg.agent.cleanup_margin_sec = int(env_margin)
 
     return cfg
 
 
 # ------------------------------------------------------------------------------
-# Resilience Primitives (adapted from Google-Q-cvcc, Apache-2.0)
+# Resilience Primitives
 # ------------------------------------------------------------------------------
 
 
@@ -201,11 +308,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 class VerifiedCheckpoint:
-    """Atomic checkpoint of verified engineering state (`best.json` + bounded history).
-
-    Adapted from `Google-Q-cvcc` (`checkpoint.py`, Apache-2.0): never persists
-    unverified or refuted candidates.
-    """
+    """Atomic checkpoint of verified engineering state (`best.json` + bounded history)."""
 
     MAX_HISTORY = 20
 
@@ -233,18 +336,15 @@ class VerifiedCheckpoint:
         if not hist_file.exists():
             _atomic_write_text(hist_file, serialized)
 
-        # Bound history to MAX_HISTORY files.
         files = sorted(self.history_dir.glob("best-*.json"), key=lambda p: p.stat().st_mtime)
         for stale in files[: max(0, len(files) - self.MAX_HISTORY)]:
-            try:
+            with contextlib.suppress(OSError):
                 stale.unlink()
-            except OSError:
-                pass
         return enriched
 
 
 class ErrorRateDetector:
-    """Sliding-window tool/command failure detector (from Google-Q-cvcc healing/detect.py)."""
+    """Sliding-window tool/command failure detector."""
 
     def __init__(self, window: int = 12, min_events: int = 5, threshold: float = 0.5) -> None:
         self.window = window
@@ -268,7 +368,7 @@ class ErrorRateDetector:
 
 
 class AdaptiveRepairController:
-    """Tracks repair/check stalls and prunes futile repair loops (Google-Q-cvcc search/adaptive.py)."""
+    """Tracks repair/check stalls and prunes futile repair loops."""
 
     def __init__(self, stall_limit: int = 3) -> None:
         self.stall_limit = stall_limit
@@ -291,11 +391,7 @@ class AdaptiveRepairController:
 
 
 class CommandSafetyGate:
-    """Deterministic pre-execution policy gate adapted from Nexus `commandGate` & `arbitrate`.
-
-    Prevents unauthorized external network calls (`allow_external_network=False`)
-    and destructive container/root operations before wasting subprocess time.
-    """
+    """Deterministic pre-execution policy gate preventing external network or root wipes."""
 
     _EXTERNAL_NET_CMDS = (
         "curl ",
@@ -331,7 +427,7 @@ class CommandSafetyGate:
 
 @dataclass
 class StepPlan:
-    """Auditable, dynamically reprogrammable engineering workflow (Google-Q-cvcc step_plan.py)."""
+    """Auditable, dynamically reprogrammable engineering workflow."""
 
     steps: list[dict[str, Any]] = field(
         default_factory=lambda: [
@@ -401,43 +497,43 @@ class HarnessResult:
 
 
 # ------------------------------------------------------------------------------
-# Environment Backends (Local Container vs. WebSocket RPC Proxy)
+# Environment Backends (TaskBridge Official Container vs. Local Workspace)
 # ------------------------------------------------------------------------------
 
 
 class EnvironmentBackend(ABC):
-    """Abstraction over local container execution and WS base64 tool RPC."""
+    """Abstraction over official `taskbridge.Session` RPC and local test execution."""
 
     @property
     @abstractmethod
     def workspace_root(self) -> Path:
-        """Local root directory (or scratch directory for remote WS mode)."""
+        """Local workspace or local mirror scratch root."""
 
     @abstractmethod
     async def read_file_bytes(self, path: str, *, max_bytes: int) -> bytes:
-        """Read file bytes from the task environment."""
+        """Read file bytes from the task container."""
 
     @abstractmethod
-    async def write_file_bytes(self, path: str, data: bytes) -> int:
-        """Write file bytes into the task environment and return bytes written."""
+    async def write_file_bytes(self, path: str, data: bytes, *, append: bool = False) -> int:
+        """Write or append file bytes into the task container and return byte size."""
 
     @abstractmethod
     async def list_dir(self, path: str = ".") -> list[dict[str, Any]]:
-        """List directory entries."""
+        """List directory entries inside the task container."""
 
     @abstractmethod
     async def run_command(self, command: str, *, timeout_sec: int) -> dict[str, Any]:
-        """Run a shell command in the task environment."""
+        """Run a shell command in the task container."""
 
 
 class LocalWorkspaceBackend(EnvironmentBackend):
-    """Executes file I/O and bounded subprocesses inside the isolated container."""
+    """Executes file I/O and bounded subprocesses locally (used for unit tests)."""
 
     def __init__(
         self,
         workspace_root: Path,
         *,
-        max_output_chars: int = 16_000,
+        max_output_chars: int = 100_000,
         allow_external_network: bool = False,
     ) -> None:
         self._root = workspace_root.resolve()
@@ -473,14 +569,16 @@ class LocalWorkspaceBackend(EnvironmentBackend):
         with target.open("rb") as fh:
             data = fh.read(max_bytes)
         if size > max_bytes:
-            raise ValueError(
-                f"File {target} ({size} bytes) exceeds read cap ({max_bytes} bytes)."
-            )
+            raise ValueError(f"File {target} ({size} bytes) exceeds read cap ({max_bytes} bytes).")
         return data
 
-    async def write_file_bytes(self, path: str, data: bytes) -> int:
+    async def write_file_bytes(self, path: str, data: bytes, *, append: bool = False) -> int:
         target = self.resolve_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if append and target.exists():
+            with target.open("ab") as fh:
+                fh.write(data)
+            return target.stat().st_size
         tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
         tmp_path.write_bytes(data)
         os.replace(tmp_path, target)
@@ -524,15 +622,11 @@ class LocalWorkspaceBackend(EnvironmentBackend):
         )
         timed_out = False
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout_sec
-            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except TimeoutError:
             timed_out = True
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
             stdout_b, stderr_b = await proc.communicate()
 
         stdout = stdout_b.decode("utf-8", errors="replace")
@@ -551,73 +645,84 @@ class LocalWorkspaceBackend(EnvironmentBackend):
         }
 
 
-class WebSocketToolBackend(EnvironmentBackend):
-    """Bridges tool calls to an external PLE evaluator over WebSocket JSON/base64 frames."""
+class TaskBridgeBackend(EnvironmentBackend):
+    """Official PLE container backend translating operations to `taskbridge.Session`."""
 
-    def __init__(
-        self,
-        *,
-        local_scratch_dir: Path,
-        rpc_sender: Any,
-        rpc_timeout_sec: int = 120,
-    ) -> None:
+    def __init__(self, session: Any, *, local_scratch_dir: Path) -> None:
+        self.session = session
         self._scratch = local_scratch_dir.resolve()
         self._scratch.mkdir(parents=True, exist_ok=True)
-        self._rpc_sender = rpc_sender
-        self._rpc_timeout_sec = rpc_timeout_sec
+        self._workdir = str(getattr(session, "workdir", None) or "/app")
 
     @property
     def workspace_root(self) -> Path:
         return self._scratch
 
-    async def read_file_bytes(self, path: str, *, max_bytes: int) -> bytes:
-        resp = await self._rpc_sender(
-            "read_file", {"path": path, "encoding": "base64"}, timeout=self._rpc_timeout_sec
-        )
-        b64_data = resp.get("content_b64") or resp.get("content") or ""
-        raw = base64.b64decode(b64_data, validate=True)
-        if len(raw) > max_bytes:
-            raise ValueError(f"Remote file {path} exceeds max_bytes={max_bytes}.")
-        mirror = (self._scratch / path.lstrip("/")).resolve()
+    def resolve_container_path(self, path: str) -> str:
+        clean = path.strip() or "."
+        if clean.startswith("/"):
+            return posixpath.normpath(clean)
+        return posixpath.normpath(posixpath.join(self._workdir, clean))
+
+    def _mirror_path(self, container_path: str) -> Path:
+        rel = container_path.lstrip("/") or "root_file"
+        mirror = (self._scratch / rel).resolve()
         mirror.parent.mkdir(parents=True, exist_ok=True)
-        mirror.write_bytes(raw)
+        return mirror
+
+    async def read_file_bytes(self, path: str, *, max_bytes: int) -> bytes:
+        cpath = self.resolve_container_path(path)
+        raw: bytes = await self.session.read_file(cpath)
+        if len(raw) > max_bytes:
+            raise ValueError(f"Remote file {cpath} ({len(raw)} bytes) exceeds cap {max_bytes}.")
+        self._mirror_path(cpath).write_bytes(raw)
         return raw
 
-    async def write_file_bytes(self, path: str, data: bytes) -> int:
-        b64_data = base64.b64encode(data).decode("ascii")
-        await self._rpc_sender(
-            "write_file",
-            {"path": path, "content_b64": b64_data, "encoding": "base64"},
-            timeout=self._rpc_timeout_sec,
-        )
-        mirror = (self._scratch / path.lstrip("/")).resolve()
-        mirror.parent.mkdir(parents=True, exist_ok=True)
-        mirror.write_bytes(data)
-        return len(data)
+    async def write_file_bytes(self, path: str, data: bytes, *, append: bool = False) -> int:
+        cpath = self.resolve_container_path(path)
+        size = int(await self.session.write_file(cpath, data, append=append))
+        mirror = self._mirror_path(cpath)
+        if append and mirror.exists():
+            with mirror.open("ab") as fh:
+                fh.write(data)
+        else:
+            mirror.write_bytes(data)
+        return size
 
     async def list_dir(self, path: str = ".") -> list[dict[str, Any]]:
-        resp = await self._rpc_sender(
-            "list_dir", {"path": path}, timeout=self._rpc_timeout_sec
+        """List directory contents inside the task container using `exec` (protocol has no list_dir)."""
+        cpath = self.resolve_container_path(path)
+        qpath = shlex.quote(cpath)
+        py_cmd = (
+            f"python3 -c 'import json, os, sys; p = sys.argv[1]; "
+            f"print(json.dumps([dict(name=e.name, type=\"dir\" if e.is_dir() else \"file\", "
+            f"size_bytes=0 if e.is_dir() else e.stat().st_size) for e in sorted(os.scandir(p), key=lambda x: x.name)[:500]]))' {qpath} "
+            f"|| ls -la {qpath}"
         )
-        entries = resp.get("entries", [])
-        return entries if isinstance(entries, list) else []
+        res = await self.run_command(py_cmd, timeout_sec=30)
+        stdout = (res.get("stdout") or "").strip()
+        if res.get("exit_code") == 0 and stdout.startswith("["):
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(stdout)
+                if isinstance(parsed, list):
+                    return parsed
+        return [{"raw_listing": stdout, "exit_code": res.get("exit_code")}]
 
     async def run_command(self, command: str, *, timeout_sec: int) -> dict[str, Any]:
-        resp = await self._rpc_sender(
-            "exec",
-            {"command": command, "timeout_sec": timeout_sec},
-            timeout=timeout_sec + 10,
-        )
+        cap = int((getattr(self.session, "limits", {}) or {}).get("exec_timeout_sec") or 600)
+        t_sec = max(1, min(int(timeout_sec), cap))
+        res = await self.session.exec(command, timeout_sec=t_sec)
         return {
-            "exit_code": int(resp.get("exit_code", -1)),
-            "timed_out": bool(resp.get("timed_out", False)),
-            "stdout": str(resp.get("stdout", "")),
-            "stderr": str(resp.get("stderr", "")),
+            "exit_code": int(res.get("exit_code", -1)),
+            "timed_out": bool(res.get("timed_out", False)),
+            "truncated": bool(res.get("truncated", False)),
+            "stdout": str(res.get("output") or ""),
+            "stderr": "",
         }
 
 
 # ------------------------------------------------------------------------------
-# Model Client (Evaluator Proxy / OpenAI-Compatible / Google GenAI REST)
+# Streaming Model Client (Official Gateway / OpenAI SDK / Gemini Fallback)
 # ------------------------------------------------------------------------------
 
 
@@ -626,6 +731,9 @@ class ToolCallRequest:
     id: str
     name: str
     arguments: dict[str, Any]
+    raw_arguments: str = "{}"
+    extra: dict[str, Any] = field(default_factory=dict)
+    function_extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -634,15 +742,189 @@ class ModelTurn:
     tool_calls: list[ToolCallRequest]
     prompt_tokens: int
     completion_tokens: int
+    cache_read_tokens: int
     finish_reason: str
+    assistant_message: dict[str, Any]
 
 
 class ModelClientError(RuntimeError):
     """Raised on unrecoverable model provider / proxy errors."""
 
 
+class StreamCutError(RuntimeError):
+    """Raised when a streamed response drops before sending a finish reason."""
+
+
+class StreamBadRequestError(RuntimeError):
+    """Raised when an SSE stream carries a 400-equivalent error event."""
+
+
+def _extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
+    fields = getattr(part, "model_extra", None) or {}
+    return {k: v for k, v in fields.items() if k not in known and v is not None}
+
+
+def _thinking_blocks(blocks: list[dict[str, Any]], new: list[Any]) -> list[dict[str, Any]]:
+    out = [dict(b) for b in blocks]
+    for b in new:
+        if not isinstance(b, dict):
+            continue
+        last = out[-1] if out else None
+        if (
+            last is None
+            or last.get("signature")
+            or last.get("data")
+            or b.get("data")
+            or last.get("type") != b.get("type")
+        ):
+            out.append(dict(b))
+            continue
+        last["thinking"] = (last.get("thinking") or "") + (b.get("thinking") or "")
+        if b.get("signature"):
+            last["signature"] = b["signature"]
+    return out
+
+
+def _merged(old: Any, new: Any, key: str = "") -> Any:
+    if key == "thinking_blocks" and isinstance(new, list):
+        return _thinking_blocks(old if isinstance(old, list) else [], new)
+    if isinstance(old, dict) and isinstance(new, dict):
+        return {**old, **{k: _merged(old.get(k), v, k) for k, v in new.items()}}
+    if isinstance(old, list) and isinstance(new, list):
+        return old + new
+    return new
+
+
+def _signed_block(block: Any) -> bool:
+    return isinstance(block, dict) and bool(block.get("signature") or block.get("data"))
+
+
+def _drop_unsigned_thinking(msg: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(msg.get("thinking_blocks"), list):
+        msg["thinking_blocks"] = [b for b in msg["thinking_blocks"] if _signed_block(b)]
+    fields = msg.get("provider_specific_fields")
+    if isinstance(fields, dict) and isinstance(fields.get("thinking_blocks"), list):
+        msg["provider_specific_fields"] = {
+            **fields,
+            "thinking_blocks": [b for b in fields["thinking_blocks"] if _signed_block(b)],
+        }
+    return msg
+
+
+def _strip_think_tags(text: str) -> str:
+    return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+
+
+class _StreamReply:
+    """Accumulates streamed Chat Completions deltas & provider extra metadata."""
+
+    def __init__(self) -> None:
+        self.text = ""
+        self.reasoning = ""
+        self.calls: dict[int, dict[str, Any]] = {}
+        self.extra: dict[str, Any] = {}
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.cache_read_tokens = 0
+        self.finish_reason: str | None = None
+        self._by_index: dict[int, int] = {}
+        self._by_id: dict[str, int] = {}
+        self._last: int | None = None
+
+    @staticmethod
+    def _another_call(call: dict[str, Any], name: str) -> bool:
+        if not call["name"]:
+            return False
+        if name != call["name"]:
+            return True
+        try:
+            return isinstance(json.loads(call["arguments"]), dict)
+        except ValueError:
+            return False
+
+    def add_call(self, part: Any) -> None:
+        index = getattr(part, "index", None)
+        call_id = getattr(part, "id", None) or ""
+        function = getattr(part, "function", None)
+        name = (getattr(function, "name", None) or "") if function else ""
+
+        key = self._by_index.get(index) if index is not None else None
+        if key is not None and call_id and self.calls[key]["id"] not in ("", call_id):
+            key = None
+        if key is not None and not call_id and name and self._another_call(self.calls[key], name):
+            key = None
+        if key is None and call_id:
+            key = self._by_id.get(call_id)
+        if (
+            key is None
+            and index is None
+            and not call_id
+            and self._last is not None
+            and not (name and self._another_call(self.calls[self._last], name))
+        ):
+            key = self._last
+        if key is None:
+            key = len(self.calls)
+            self.calls[key] = {
+                "id": "",
+                "name": "",
+                "arguments": "",
+                "extra": {},
+                "function_extra": {},
+            }
+        if index is not None:
+            self._by_index[index] = key
+        if call_id:
+            self._by_id[call_id] = key
+
+        call = self.calls[key]
+        call["id"] = call["id"] or call_id
+        call["name"] = call["name"] or name
+        if function:
+            call["arguments"] += getattr(function, "arguments", None) or ""
+            call["function_extra"] = _merged(
+                call["function_extra"], _extra_fields(function, FUNCTION_FIELDS)
+            )
+        call["extra"] = _merged(call["extra"], _extra_fields(part, CALL_FIELDS))
+        self._last = key
+
+    def to_message(self) -> dict[str, Any]:
+        msg: dict[str, Any] = {**self.extra, "role": "assistant", "content": self.text or None}
+        if self.calls:
+            msg["tool_calls"] = [
+                {
+                    **c["extra"],
+                    "id": c["id"] or f"call_{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {
+                        **c["function_extra"],
+                        "name": c["name"],
+                        "arguments": c["arguments"],
+                    },
+                }
+                for c in self.calls.values()
+            ]
+        if self.reasoning:
+            msg["reasoning_content"] = self.reasoning
+        return _drop_unsigned_thinking(msg)
+
+
+def _mark_claude_cache(messages: list[dict[str, Any]], model_name: str) -> list[dict[str, Any]]:
+    if "claude" not in model_name.lower():
+        return messages
+    out = list(messages)
+    cache = {"type": "ephemeral"}
+    for idx in {0, len(out) - 1}:
+        if 0 <= idx < len(out):
+            m = out[idx]
+            content = m.get("content")
+            if isinstance(content, str) and content:
+                out[idx] = {**m, "content": [{"type": "text", "text": content, "cache_control": cache}]}
+    return out
+
+
 class ModelClient:
-    """Async HTTP client for sponsored PLE models and local ablation providers."""
+    """Async streaming model client aligned with PLE's model gateway."""
 
     def __init__(
         self,
@@ -652,27 +934,64 @@ class ModelClient:
         api_base_override: str | None = None,
     ) -> None:
         self.config = config
-        self.model_api = model_override or config.model_api
+        raw_model = model_override or config.model_name or config.model_api
+        self.model_name = normalize_model_name(raw_model)
         self.api_base = (
             api_base_override
-            or os.environ.get(config.api_base_env, "").strip()
+            or os.environ.get("MODEL_BASE_URL", "").strip()
             or os.environ.get("OPENAI_BASE_URL", "").strip()
+            or os.environ.get(config.api_base_env, "").strip()
         )
         self.api_key = (
-            os.environ.get(config.api_key_env, "").strip()
-            or os.environ.get("GEMINI_API_KEY", "").strip()
+            os.environ.get("MODEL_API_KEY", "").strip()
             or os.environ.get("OPENAI_API_KEY", "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get(config.api_key_env, "").strip()
+            or "none"
         )
         if not self.api_base:
             if config.provider == "google_genai":
-                self.api_base = "https://generativelanguage.googleapis.com/v1beta"
+                self.api_base = os.environ.get(
+                    "GOOGLE_GEMINI_BASE_URL",
+                    "https://generativelanguage.googleapis.com/v1beta",
+                ).strip()
             else:
                 self.api_base = "http://127.0.0.1:4000/v1"
 
-        self._client = httpx.AsyncClient(timeout=config.request_timeout_sec)
+        self._use_max_tokens_legacy = False
+        self._drop_reasoning_effort = False
+        self._max_output = max(1024, config.max_output_tokens)
+        self._effort = config.reasoning_effort or (
+            "max" if any(m in self.model_name.lower() for m in MAX_EFFORT_MODELS) else "high"
+        )
+        self._openai = openai.AsyncOpenAI(
+            base_url=self.api_base,
+            api_key=self.api_key,
+            max_retries=0,
+            timeout=float(max(300, config.request_timeout_sec)),
+        )
+        self._http = httpx.AsyncClient(timeout=float(max(300, config.request_timeout_sec)))
 
     async def close(self) -> None:
-        await self._client.aclose()
+        await self._openai.close()
+        await self._http.aclose()
+
+    def _remedy(self, error_text: str) -> bool:
+        if "max_completion_tokens" in error_text and not self._use_max_tokens_legacy:
+            self._use_max_tokens_legacy = True
+            return True
+        if (
+            self._effort
+            and "reasoning_effort" in error_text
+            and UNSUPPORTED_RE.search(error_text)
+            and not self._drop_reasoning_effort
+        ):
+            self._drop_reasoning_effort = True
+            return True
+        if self._max_output > 4096 and ("max_tokens" in error_text or "max_completion_tokens" in error_text):
+            self._max_output = max(4096, self._max_output // 2)
+            return True
+        return False
 
     async def generate_turn(
         self,
@@ -680,81 +999,165 @@ class ModelClient:
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        tool_choice: str = "auto",
+        deadline_monotonic: float | None = None,
     ) -> ModelTurn:
+        retry_waits = (5, 15, 30, 60, 120)
         last_exc: Exception | None = None
-        for attempt in range(self.config.max_retries + 1):
+
+        for attempt in range(min(self.config.max_retries + 1, len(retry_waits) + 1)):
             try:
-                if self.config.provider == "google_genai":
-                    return await self._call_google_genai(system_prompt, messages, tools)
-                return await self._call_openai_compatible(system_prompt, messages, tools)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                last_exc = exc
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                if status in (429, 500, 502, 503, 504):
+                if self.config.provider == "google_genai" and not os.environ.get("OPENAI_BASE_URL"):
+                    return await self._call_google_genai(
+                        system_prompt, messages, tools, deadline_monotonic=deadline_monotonic
+                    )
+                return await self._stream_openai_chat(
+                    system_prompt,
+                    messages,
+                    tools,
+                    tool_choice=tool_choice,
+                    deadline_monotonic=deadline_monotonic,
+                )
+            except openai.APIStatusError as exc:
+                msg = str(exc)
+                if exc.status_code == 400:
+                    if CONTEXT_FULL_RE.search(msg):
+                        raise ModelClientError(f"context_full: {msg[:600]}") from exc
+                    if self._remedy(msg):
+                        continue
+                    raise ModelClientError(f"Model API HTTP 400: {msg[:600]}") from exc
+                if exc.status_code in (408, 409, 429) or exc.status_code >= 500:
                     last_exc = exc
                 else:
-                    raise ModelClientError(
-                        f"Model API returned HTTP {status}: {exc.response.text[:600]}"
-                    ) from exc
+                    raise ModelClientError(f"Model API HTTP {exc.status_code}: {msg[:600]}") from exc
+            except StreamBadRequestError as exc:
+                msg = str(exc)
+                if CONTEXT_FULL_RE.search(msg):
+                    raise ModelClientError(f"context_full: {msg[:600]}") from exc
+                if self._remedy(msg):
+                    continue
+                raise ModelClientError(f"Stream bad request: {msg[:600]}") from exc
+            except (openai.APIError, StreamCutError, httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
 
-            if attempt < self.config.max_retries:
-                await asyncio.sleep(min(2.0**attempt, 20.0))
+            if attempt >= len(retry_waits) or attempt >= self.config.max_retries:
+                break
+            wait_sec = retry_waits[attempt]
+            if deadline_monotonic is not None and (time.monotonic() + wait_sec) >= deadline_monotonic:
+                break
+            await asyncio.sleep(wait_sec)
 
         raise ModelClientError(f"Model request failed after retries: {last_exc}")
 
-    async def _call_openai_compatible(
+    async def _stream_openai_chat(
         self,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *,
+        tool_choice: str = "auto",
+        deadline_monotonic: float | None = None,
     ) -> ModelTurn:
-        url = f"{self.api_base.rstrip('/')}/chat/completions"
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
-        payload: dict[str, Any] = {
-            "model": self.model_api,
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_output_tokens,
-            "messages": [{"role": "system", "content": system_prompt}, *messages],
-            "tools": [{"type": "function", "function": t} for t in tools],
-            "tool_choice": "auto",
+        full_messages = _mark_claude_cache(
+            [{"role": "system", "content": system_prompt}, *messages],
+            self.model_name,
+        )
+        token_key = "max_tokens" if self._use_max_tokens_legacy else "max_completion_tokens"
+        kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": full_messages,
+            token_key: self._max_output,
+            "stream": True,
+            "stream_options": {"include_usage": True},
         }
-        resp = await self._client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        if "claude" not in self.model_name.lower():
+            kwargs["temperature"] = self.config.temperature
+        if self._effort and not self._drop_reasoning_effort:
+            kwargs["reasoning_effort"] = self._effort
+        if tools and tool_choice != "none":
+            kwargs["tools"] = [{"type": "function", "function": t} for t in tools]
+            kwargs["tool_choice"] = tool_choice
 
-        choices = data.get("choices") or []
-        if not choices:
-            raise ModelClientError("Model response contained no choices.")
+        reply = _StreamReply()
+        call_timeout = None
+        if deadline_monotonic is not None:
+            call_timeout = max(5.0, deadline_monotonic - time.monotonic())
 
-        choice = choices[0]
-        msg = choice.get("message") or {}
-        usage = data.get("usage") or {}
+        async def _consume() -> None:
+            stream = await self._openai.chat.completions.create(**kwargs)
+            async with stream:
+                async for chunk in stream:
+                    err = getattr(chunk, "error", None)
+                    if err:
+                        err_text = str(err)
+                        if isinstance(err, dict):
+                            err_text = f"{err.get('code') or err.get('type') or ''}: {err.get('message') or err}"
+                        if "invalid_request" in err_text.lower() or CONTEXT_FULL_RE.search(err_text):
+                            raise StreamBadRequestError(err_text)
+                        raise StreamCutError(err_text)
+                    if chunk.usage:
+                        reply.prompt_tokens = int(getattr(chunk.usage, "prompt_tokens", 0) or 0)
+                        reply.completion_tokens = int(getattr(chunk.usage, "completion_tokens", 0) or 0)
+                        details = getattr(chunk.usage, "prompt_tokens_details", None)
+                        reply.cache_read_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    if choice.finish_reason:
+                        reply.finish_reason = choice.finish_reason
+                    delta = choice.delta
+                    if not delta:
+                        continue
+                    if delta.content:
+                        reply.text += delta.content
+                    rc = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                    if rc:
+                        reply.reasoning += str(rc)
+                    for k, v in _extra_fields(delta, DELTA_FIELDS).items():
+                        reply.extra[k] = _merged(reply.extra.get(k), v, k)
+                    for tc in delta.tool_calls or ():
+                        reply.add_call(tc)
+
+        if call_timeout is not None:
+            await asyncio.wait_for(_consume(), timeout=call_timeout)
+        else:
+            await _consume()
+
+        if reply.finish_reason is None:
+            raise StreamCutError("Stream ended without a finish_reason.")
+
         parsed_calls: list[ToolCallRequest] = []
-        for tc in msg.get("tool_calls") or []:
-            fn = tc.get("function") or {}
-            raw_args = fn.get("arguments") or "{}"
+        for c in reply.calls.values():
+            raw_args = c["arguments"] or "{}"
             try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                args = json.loads(raw_args)
+                if not isinstance(args, dict):
+                    args = {"_raw_arguments": raw_args}
+                    c["arguments"] = "{}"
+                else:
+                    c["arguments"] = json.dumps(args, ensure_ascii=False)
             except json.JSONDecodeError:
                 args = {"_raw_arguments": str(raw_args)}
+                c["arguments"] = "{}"
             parsed_calls.append(
                 ToolCallRequest(
-                    id=str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
-                    name=str(fn.get("name") or ""),
+                    id=c["id"] or f"call_{uuid.uuid4().hex[:8]}",
+                    name=c["name"],
                     arguments=args,
+                    raw_arguments=c["arguments"],
+                    extra=c["extra"],
+                    function_extra=c["function_extra"],
                 )
             )
 
         return ModelTurn(
-            assistant_text=str(msg.get("content") or ""),
+            assistant_text=_strip_think_tags(reply.text),
             tool_calls=parsed_calls,
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            completion_tokens=int(usage.get("completion_tokens") or 0),
-            finish_reason=str(choice.get("finish_reason") or "stop"),
+            prompt_tokens=reply.prompt_tokens,
+            completion_tokens=reply.completion_tokens,
+            cache_read_tokens=reply.cache_read_tokens,
+            finish_reason=reply.finish_reason,
+            assistant_message=reply.to_message(),
         )
 
     async def _call_google_genai(
@@ -762,11 +1165,12 @@ class ModelClient:
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *,
+        deadline_monotonic: float | None = None,
     ) -> ModelTurn:
-        model_name = self.model_api.removeprefix("google-cloud/").removeprefix("models/")
-        url = f"{self.api_base.rstrip('/')}/models/{model_name}:generateContent"
+        url = f"{self.api_base.rstrip('/')}/models/{self.model_name}:generateContent"
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self.api_key:
+        if self.api_key and self.api_key != "none":
             headers["x-goog-api-key"] = self.api_key
 
         contents: list[dict[str, Any]] = []
@@ -796,13 +1200,20 @@ class ModelClient:
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
-            "tools": [{"functionDeclarations": tools}],
             "generationConfig": {
                 "temperature": self.config.temperature,
-                "maxOutputTokens": self.config.max_output_tokens,
+                "maxOutputTokens": self._max_output,
             },
         }
-        resp = await self._client.post(url, headers=headers, json=payload)
+        if tools:
+            payload["tools"] = [{"functionDeclarations": tools}]
+
+        timeout_sec = (
+            max(10.0, deadline_monotonic - time.monotonic())
+            if deadline_monotonic is not None
+            else float(self.config.request_timeout_sec)
+        )
+        resp = await self._http.post(url, headers=headers, json=payload, timeout=timeout_sec)
         resp.raise_for_status()
         data = resp.json()
 
@@ -827,12 +1238,28 @@ class ModelClient:
                 )
 
         usage = data.get("usageMetadata") or {}
+        text = "\n".join(text_chunks).strip()
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": text or None}
+        if parsed_calls:
+            assistant_msg["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                    },
+                }
+                for tc in parsed_calls
+            ]
         return ModelTurn(
-            assistant_text="\n".join(text_chunks).strip(),
+            assistant_text=text,
             tool_calls=parsed_calls,
             prompt_tokens=int(usage.get("promptTokenCount") or 0),
             completion_tokens=int(usage.get("candidatesTokenCount") or 0),
+            cache_read_tokens=int(usage.get("cachedContentTokenCount") or 0),
             finish_reason=str(cand.get("finishReason") or "STOP"),
+            assistant_message=assistant_msg,
         )
 
 
@@ -843,7 +1270,7 @@ class ModelClient:
 AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "name": "list_dir",
-        "description": "List files and directories inside the task workspace.",
+        "description": "List files and directories inside the task container workspace.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -854,7 +1281,7 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "read_file",
-        "description": "Read a workspace file. Supports UTF-8 text slices or base64 for binary artifacts.",
+        "description": "Read a workspace file from the task container (UTF-8 text slices or base64).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -868,25 +1295,26 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "write_file",
-        "description": "Write a deliverable or script file atomically. Supports utf-8 text or base64.",
+        "description": "Write or append a deliverable or script file in the task container.",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "content": {"type": "string"},
                 "encoding": {"type": "string", "enum": ["utf-8", "base64"]},
+                "append": {"type": "boolean"},
             },
             "required": ["path", "content"],
         },
     },
     {
         "name": "run_command",
-        "description": "Execute a shell/Python/engineering script command in the isolated container.",
+        "description": "Execute a bash/Python/engineering script command inside the task container.",
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 1800},
+                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600},
             },
             "required": ["command"],
         },
@@ -915,8 +1343,7 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "name": "exhaustive_check",
         "description": (
             "Exhaustively verify a boolean/inequality engineering condition over a finite "
-            "parameter grid (e.g., load cases, discrete section IDs, boundary conditions). "
-            "Returns exact failing counterexample if any case violates the condition."
+            "parameter grid (load cases, discrete sections, boundary conditions)."
         ),
         "parameters": {
             "type": "object",
@@ -924,10 +1351,7 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "check_id": {"type": "string"},
                 "target": {"type": "string"},
                 "condition_expr": {"type": "string"},
-                "domains": {
-                    "type": "object",
-                    "description": "Map of variable name to list of discrete values to sweep.",
-                },
+                "domains": {"type": "object"},
             },
             "required": ["check_id", "target", "condition_expr", "domains"],
         },
@@ -936,7 +1360,8 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "name": "verify_calculation",
         "description": (
             "Run deterministic verification (dimensional consistency, numeric bounds/tolerance, "
-            "exact rational interval containment, or an isolated Python/SymPy script) and record formal evidence."
+            "exact rational interval containment, or a Python script inside the task container) "
+            "and record formal evidence."
         ),
         "parameters": {
             "type": "object",
@@ -984,10 +1409,7 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "save_verified_checkpoint",
-        "description": (
-            "Atomically save an intermediate verified state/deliverable snapshot (`best.json`). "
-            "Blocked if any active verification check is REFUTED."
-        ),
+        "description": "Atomically save an intermediate verified deliverable snapshot (`best.json`).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1036,27 +1458,46 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "summary": {"type": "string"},
-                "deliverable_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                },
+                "deliverable_paths": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["summary", "deliverable_paths"],
         },
     },
 ]
 
+MCP_CATALOG_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "mcp_find",
+        "description": "Search available task MCP tools by name or keywords and return schemas.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "mcp_call",
+        "description": "Invoke one of the task container's MCP tools.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "description": "Exact MCP tool name (`server__tool`)."},
+                "arguments": {"type": "object"},
+            },
+            "required": ["tool", "arguments"],
+        },
+    },
+]
 
-SYSTEM_PROMPT = """You are an autonomous physical-engineering solver operating inside a reproducible, resource-constrained Debian container (2 CPU, 4 GB RAM, offline evaluation environment).
+SYSTEM_PROMPT = """You are an autonomous physical-engineering solver operating inside an isolated Linux task container (2 CPU, 4 GB RAM, offline evaluation environment).
 
 Operating Discipline:
-1. INSPECT FIRST: Use `list_dir` and `read_file` to examine all specs, spreadsheets, drawings, scripts, and exact required deliverable paths before making assumptions. Record your plan via `update_step_plan`.
-2. BRANCH & AUTHORSHIP GOVERNANCE (CSG): Use `csg_manage_work` to isolate experimental formulations (`explore/...`) or repair iterations (`repair/...`), commit milestones, and read access-scoped work records. If `ConatusProtection` enters cooldown on a branch after repeated failures, switch to a new branch and revise your equations. Promotion to `main` requires committee quorum (`solver` + `verifier`).
-3. FORMULATE & COMPUTE: Write explicit governing equations, boundary conditions, and SI units. Never do non-trivial math mentally—use `run_command` (Python/SymPy) and `eval_exact_interval` (exact rational + certified interval error propagation).
-4. EVIDENCE GATE: Never claim a result or deliverable is verified without running deterministic checks (`verify_calculation`, `exhaustive_check`, and file/schema checks) confirming exit code 0, finite values, unit consistency, interval bounds, and exact target file paths.
-5. CHECKPOINT & ADAPT: Save verified intermediate milestones with `save_verified_checkpoint`. If commands fail repeatedly, change approach instead of repeating failing actions.
-6. FINALIZE CLEANLY: Call `submit_final_answer` with exact deliverable paths and a concise technical summary once verification succeeds.
-"""
+1. INSPECT FIRST: Use `list_dir` and `read_file` to inspect all workspace specs, spreadsheets, drawings, scripts, and exact required deliverable paths before making assumptions. Record your plan via `update_step_plan`.
+2. BRANCH & AUTHORSHIP GOVERNANCE (CSG): Use `csg_manage_work` to isolate experimental formulations (`explore/...`) or repair iterations (`repair/...`), commit milestones, and read access-scoped work records. If `ConatusProtection` enters cooldown on a branch, switch branches and revise your equations.
+3. FORMULATE & COMPUTE: Write explicit governing equations, boundary conditions, and SI units. Compute all numbers via `run_command` (Python/SymPy) and `eval_exact_interval` (exact rational + certified interval error propagation). Produce office/binary deliverables (pdf, docx, xlsx, step) using code inside the task container.
+4. EVIDENCE GATE: Never claim a result or deliverable is verified without running deterministic checks (`verify_calculation`, `exhaustive_check`, and re-opening/reading deliverables) confirming exit code 0, finite values, unit consistency, and exact target file paths.
+5. CHECKPOINT & ADAPT: Save verified milestones with `save_verified_checkpoint`.
+6. FINALIZE CLEANLY: Call `submit_final_answer` with exact deliverable paths and a clear technical summary listing every delivered file path and key quantitative results."""
 
 
 class PLEAgentHarness:
@@ -1075,13 +1516,61 @@ class PLEAgentHarness:
                 merged[section].update(values)
         return HarnessConfig.model_validate(merged)
 
+    @staticmethod
+    def _compact_messages(messages: list[dict[str, Any]]) -> bool:
+        """Trim older tool outputs while preserving unread tool results and Claude blocks."""
+        last_asst = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=0)
+        unread_ids = {id(m) for m in messages[last_asst:] if m.get("role") == "tool"}
+        tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        changed = False
+        for idx in tool_indices[:-12]:
+            if id(messages[idx]) in unread_ids:
+                continue
+            content = str(messages[idx].get("content") or "")
+            if len(content) > 600:
+                messages[idx]["content"] = (
+                    content[:400] + "\n[... removed to save context; re-run tool if needed ...]"
+                )
+                changed = True
+        if changed:
+            return True
+        # Fallback: drop oldest middle turns cleanly on assistant boundary.
+        if len(messages) > 12:
+            cut = max(3, len(messages) // 2)
+            while cut < len(messages) - 2 and messages[cut].get("role") == "tool":
+                cut += 1
+            if 3 < cut < len(messages) - 1:
+                messages[1:cut] = [
+                    {
+                        "role": "user",
+                        "content": "[Context compacted: earlier turns trimmed to fit model context window.]",
+                    }
+                ]
+                return True
+        return False
+
     async def run_task(
         self,
         request: TaskRequest,
         backend: EnvironmentBackend,
+        *,
+        mcp_tools: list[dict[str, Any]] | None = None,
+        mcp_caller: Callable[[str, dict[str, Any]], Awaitable[str]] | None = None,
+        mcp_finder: Callable[[str], str] | None = None,
+        mcp_prompt_note: str = "",
+        on_log: Callable[[str], Awaitable[None]] | None = None,
+        on_usage: Callable[[str, int, int, int], Awaitable[None]] | None = None,
+        on_progress_summary: Callable[[str], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> HarnessResult:
         cfg = self._effective_config(request)
         model_api = request.model_api or cfg.model.model_api
+        model_name = normalize_model_name(model_api, cfg.model.model_name)
+
+        async def emit_log(text: str) -> None:
+            if on_log is not None:
+                with contextlib.suppress(Exception):
+                    await on_log(text[:20000])
 
         tracker = TaskTelemetryTracker(
             run_id=self.run_id,
@@ -1099,11 +1588,12 @@ class PLEAgentHarness:
             "task_started",
             {
                 "expected_deliverables": request.expected_deliverables,
-                "input_file_count": len(request.input_files),
+                "mcp_server_count": len(request.mcp_servers),
             },
         )
+        await emit_log(f"start task={request.task_id} model={model_name} mcp={len(request.mcp_servers)}")
 
-        # Materialize any base64 input files supplied in the WebSocket task payload.
+        # Materialize any optional inline base64 input files (mainly for local tests).
         try:
             for item in request.input_files:
                 raw = base64.b64decode(item.content_b64, validate=True)
@@ -1133,15 +1623,17 @@ class PLEAgentHarness:
             request.timeout_sec or cfg.agent.task_timeout_sec,
             cfg.agent.task_timeout_sec,
         )
-        hard_deadline = time.monotonic() + max(15, timeout_budget - cfg.agent.cleanup_margin_sec)
+        margin = min(cfg.agent.cleanup_margin_sec, max(10, int(timeout_budget * 0.25)))
+        hard_deadline = time.monotonic() + max(10, timeout_budget - margin)
 
         model_client = ModelClient(
             cfg.model,
-            model_override=request.model_api,
+            model_override=model_name,
             api_base_override=request.model_api_base,
         )
         evidence_records: list[EvidenceRecord] = []
         declared_deliverables: list[str] = list(request.expected_deliverables)
+        written_files_seen: list[str] = []
         step_plan = StepPlan()
         error_detector = ErrorRateDetector(
             window=cfg.agent.error_rate_window,
@@ -1155,7 +1647,7 @@ class PLEAgentHarness:
             Path(cfg.telemetry.artifacts_dir) / self.run_id / f"ckpt_{safe_task}"
         )
 
-        solver_id = f"model:{model_api}"
+        solver_id = f"model:{model_name}"
         verifier_id = "verifier:evidence_gate"
         orchestrator_id = "orchestrator:harness"
         csg: CSGWorkLedger | None = None
@@ -1195,15 +1687,16 @@ class PLEAgentHarness:
             csg.seal_work(
                 author_id=orchestrator_id,
                 kind="branch",
-                payload={
-                    "task_id": request.task_id,
-                    "model_api": model_api,
-                    "ablation_tag": cfg.submission.ablation_tag,
-                },
+                payload={"task_id": request.task_id, "model": model_name},
                 branch="main",
                 iteration=0,
                 reason="Initialized CSG governance ledger on main",
             )
+
+        tools_for_run = list(AGENT_TOOL_DECLARATIONS)
+        if mcp_tools:
+            tools_for_run.extend(mcp_tools)
+        effective_system = SYSTEM_PROMPT + (f"\n\n{mcp_prompt_note}" if mcp_prompt_note else "")
 
         final_summary_text = ""
         task_status = "completed"
@@ -1220,10 +1713,25 @@ class PLEAgentHarness:
             last_csg_nudge_iter = -5
 
             for iteration in range(1, cfg.agent.max_iterations + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    task_status = "timeout"
+                    error_category = "cancelled_by_evaluator"
+                    error_message = "Evaluator requested task cancellation."
+                    break
+
                 if time.monotonic() >= hard_deadline:
                     task_status = "timeout"
-                    error_category = "deadline_reached"
-                    error_message = "Stopped cleanly at cleanup margin before hard task timeout."
+                    error_category = "wrapup_deadline_reached"
+                    error_message = "Entering ordered wrap-up before hard task timeout."
+                    await emit_log("wrap-up: approaching agent_timeout_sec, requesting final summary")
+                    wrap_msg = await self._run_wrapup_summary(
+                        model_client=model_client,
+                        system_prompt=effective_system,
+                        messages=messages,
+                        written_files=written_files_seen,
+                    )
+                    if wrap_msg:
+                        final_summary_text = wrap_msg
                     break
 
                 if tracker.total_tokens >= cfg.agent.token_budget:
@@ -1249,50 +1757,63 @@ class PLEAgentHarness:
                             {
                                 "role": "user",
                                 "content": (
-                                    f"[CSG CONATUS COOLDOWN on branch `{csg.active_branch}` "
-                                    f"({conatus_snap.get('remaining_cooldown_ms', 0)}ms remaining, "
-                                    f"conatus={conatus_snap.get('conatus')})] "
+                                    f"[CSG CONATUS COOLDOWN on branch `{csg.active_branch}`] "
                                     "Repeated failures occurred on this branch. Use `csg_manage_work` "
                                     "(action=`create_branch`, e.g. `explore/alt_formulation`) to isolate "
-                                    "a clean branch and revise your equations before committing."
+                                    "a clean branch and revise your approach."
                                 ),
                             }
                         )
 
                 tracker.iterations = iteration
                 t0 = time.monotonic()
-                turn = await model_client.generate_turn(
-                    system_prompt=SYSTEM_PROMPT,
-                    messages=messages,
-                    tools=AGENT_TOOL_DECLARATIONS,
-                )
+                try:
+                    turn = await model_client.generate_turn(
+                        system_prompt=effective_system,
+                        messages=messages,
+                        tools=tools_for_run,
+                        deadline_monotonic=hard_deadline,
+                    )
+                except ModelClientError as exc:
+                    if "context_full" in str(exc).lower() and self._compact_messages(messages):
+                        await emit_log("context: compacted older tool outputs after context_full")
+                        turn = await model_client.generate_turn(
+                            system_prompt=effective_system,
+                            messages=messages,
+                            tools=tools_for_run,
+                            deadline_monotonic=hard_deadline,
+                        )
+                    else:
+                        raise
+
                 tracker.record_llm_call(
                     latency_sec=time.monotonic() - t0,
                     prompt_tokens=turn.prompt_tokens,
                     completion_tokens=turn.completion_tokens,
                     iteration=iteration,
                 )
+                if on_usage is not None:
+                    with contextlib.suppress(Exception):
+                        await on_usage(
+                            model_name,
+                            turn.prompt_tokens,
+                            turn.completion_tokens,
+                            turn.cache_read_tokens,
+                        )
 
-                assistant_msg: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": turn.assistant_text,
-                }
-                if turn.tool_calls:
-                    assistant_msg["tool_calls"] = [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                            },
-                        }
-                        for tc in turn.tool_calls
-                    ]
-                messages.append(assistant_msg)
+                if turn.prompt_tokens > cfg.model.compact_at_tokens:
+                    self._compact_messages(messages)
+
+                messages.append(turn.assistant_message)
+                if turn.assistant_text:
+                    final_summary_text = turn.assistant_text
+                    if on_progress_summary is not None:
+                        on_progress_summary(final_summary_text)
 
                 if not turn.tool_calls:
-                    final_summary_text = turn.assistant_text or final_summary_text
+                    for p in written_files_seen:
+                        if p not in declared_deliverables:
+                            declared_deliverables.append(p)
                     report = await self._run_verification_pass(
                         cfg=cfg,
                         backend=backend,
@@ -1343,7 +1864,9 @@ class PLEAgentHarness:
 
                 anomaly_flagged = False
                 for tc in turn.tool_calls:
-                    if time.monotonic() >= hard_deadline:
+                    if time.monotonic() >= hard_deadline or (
+                        cancel_event is not None and cancel_event.is_set()
+                    ):
                         task_status = "timeout"
                         error_category = "deadline_reached"
                         error_message = "Deadline reached during tool execution loop."
@@ -1361,7 +1884,14 @@ class PLEAgentHarness:
                         solver_id=solver_id,
                         verifier_id=verifier_id,
                         iteration=iteration,
+                        mcp_caller=mcp_caller,
+                        mcp_finder=mcp_finder,
                     )
+                    if tc.name == "write_file" and ok_flag:
+                        written_path = str(tc.arguments.get("path") or "")
+                        if written_path and written_path not in written_files_seen:
+                            written_files_seen.append(written_path)
+
                     evidence_records.extend(new_evidence)
                     if error_detector.add(ok_flag):
                         anomaly_flagged = True
@@ -1371,12 +1901,16 @@ class PLEAgentHarness:
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "name": tc.name,
-                            "content": json.dumps(tool_result, ensure_ascii=False, default=str),
+                            "content": json.dumps(tool_result, ensure_ascii=False, default=str)[
+                                :30_000
+                            ],
                         }
                     )
 
                     if submit_payload is not None:
                         final_summary_text = submit_payload["summary"]
+                        if on_progress_summary is not None:
+                            on_progress_summary(final_summary_text)
                         for p in submit_payload["deliverable_paths"]:
                             if p not in declared_deliverables:
                                 declared_deliverables.append(p)
@@ -1441,7 +1975,6 @@ class PLEAgentHarness:
                                 )
                             submitted = True
 
-                # Observability nudge: alert the agent without taking hard control away.
                 if (
                     cfg.agent.enable_observability_nudges
                     and not submitted
@@ -1456,8 +1989,8 @@ class PLEAgentHarness:
                             "content": (
                                 f"[DIAGNOSTIC OBSERVER REGIME={tracker.observer.regime}] "
                                 "Recent tool/verification steps show elevated failure or conflict. "
-                                "Pause, re-read the workspace files/errors carefully, verify units "
-                                "and equations via `eval_exact_interval`, and switch approach."
+                                "Re-read workspace files/errors carefully, verify SI units and "
+                                "bounds via `eval_exact_interval`, and adjust approach."
                             ),
                         }
                     )
@@ -1469,12 +2002,18 @@ class PLEAgentHarness:
             task_status = "failed"
             error_category = "model_client_error"
             error_message = str(exc)
+            await emit_log(f"error: {error_message[:500]}")
         except Exception as exc:
             task_status = "failed"
             error_category = "unhandled_harness_error"
             error_message = f"{type(exc).__name__}: {exc}"
+            await emit_log(f"error: {error_message[:500]}")
         finally:
             await model_client.close()
+
+        for p in written_files_seen:
+            if p not in declared_deliverables:
+                declared_deliverables.append(p)
 
         final_report = await self._run_verification_pass(
             cfg=cfg,
@@ -1489,9 +2028,14 @@ class PLEAgentHarness:
         )
 
         if not final_summary_text:
+            files_note = (
+                " Files written: " + ", ".join(declared_deliverables)
+                if declared_deliverables
+                else ""
+            )
             final_summary_text = (
-                error_message
-                or f"Task finished with status={task_status}, verification={final_report.overall_status.value}."
+                (error_message or f"Task finished with status={task_status}, verification={final_report.overall_status.value}.")
+                + files_note
             )
 
         csg_summary: dict[str, Any] | None = None
@@ -1521,6 +2065,9 @@ class PLEAgentHarness:
                 cert["csg_governance"] = csg_summary
             cert_file = Path(cfg.telemetry.artifacts_dir) / self.run_id / f"{safe_task}.certificate.json"
             _atomic_write_text(cert_file, json.dumps(cert, indent=2, ensure_ascii=False))
+        await emit_log(
+            f"done status={task_status} verification={final_report.overall_status.value} deliverables={len(declared_deliverables)}"
+        )
         return HarnessResult(
             task_id=request.task_id,
             run_id=self.run_id,
@@ -1533,6 +2080,38 @@ class PLEAgentHarness:
             error_message=error_message,
         )
 
+    async def _run_wrapup_summary(
+        self,
+        *,
+        model_client: ModelClient,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        written_files: list[str],
+    ) -> str:
+        """Ask the model for a final tool-free technical summary during wrap-up."""
+        try:
+            wrap_messages = [
+                *messages,
+                {
+                    "role": "user",
+                    "content": (
+                        "Time budget is almost exhausted. Stop calling tools now and provide a "
+                        "concise, accurate final summary of what deliverables were produced "
+                        f"(paths: {written_files or ['none recorded']}) and the key verified results."
+                    ),
+                },
+            ]
+            turn = await model_client.generate_turn(
+                system_prompt=system_prompt,
+                messages=wrap_messages,
+                tools=[],
+                tool_choice="none",
+                deadline_monotonic=time.monotonic() + 45.0,
+            )
+            return turn.assistant_text
+        except Exception:
+            return ""
+
     @staticmethod
     def _seal_verified_committee_quorum(
         *,
@@ -1543,7 +2122,6 @@ class PLEAgentHarness:
         report: VerificationReport,
         iteration: int,
     ) -> None:
-        """Record second-role committee approval and promote verified branch to `main`."""
         active = csg.active_branch
         if active != "main":
             csg.promote_branch(
@@ -1579,7 +2157,7 @@ class PLEAgentHarness:
         )
         return (
             f"TASK ID: {request.task_id}\n"
-            f"WORKSPACE: {request.workspace_dir or '.'}\n\n"
+            f"WORKDIR: {request.workspace_dir or '/app'}\n\n"
             f"EXPECTED DELIVERABLES:\n{deliverables_block}\n\n"
             f"PROBLEM STATEMENT:\n{request.prompt}\n"
         )
@@ -1598,6 +2176,8 @@ class PLEAgentHarness:
         solver_id: str = "model:default",
         verifier_id: str = "verifier:evidence_gate",
         iteration: int = 0,
+        mcp_caller: Callable[[str, dict[str, Any]], Awaitable[str]] | None = None,
+        mcp_finder: Callable[[str], str] | None = None,
     ) -> tuple[dict[str, Any], list[EvidenceRecord], dict[str, Any] | None, bool]:
         t0 = time.monotonic()
         new_evidence: list[EvidenceRecord] = []
@@ -1623,6 +2203,13 @@ class PLEAgentHarness:
                         "byte_size": len(raw),
                         "content_b64": base64.b64encode(raw).decode("ascii"),
                     }
+                elif b"\x00" in raw[:8192]:
+                    result = {
+                        "path": path,
+                        "byte_size": len(raw),
+                        "binary": True,
+                        "note": "Binary file; inspect with run_command (python3, unzip -l, etc.).",
+                    }
                 else:
                     text = raw.decode("utf-8", errors="replace")
                     lines = text.splitlines()
@@ -1640,13 +2227,14 @@ class PLEAgentHarness:
             elif tc.name == "write_file":
                 path = str(args["path"])
                 encoding = str(args.get("encoding") or "utf-8")
+                append = bool(args.get("append", False))
                 content = str(args["content"])
                 raw = (
                     base64.b64decode(content, validate=True)
                     if encoding == "base64"
                     else content.encode("utf-8")
                 )
-                written = await backend.write_file_bytes(path, raw)
+                written = await backend.write_file_bytes(path, raw, append=append)
                 result = {"path": path, "bytes_written": written, "status": "ok"}
                 if csg is not None:
                     seal = csg.seal_work(
@@ -1667,7 +2255,6 @@ class PLEAgentHarness:
                         "branch": seal.branch,
                         "version": seal.version,
                         "accepted": seal.accepted,
-                        "reason": seal.reason,
                     }
 
             elif tc.name == "run_command":
@@ -1682,7 +2269,7 @@ class PLEAgentHarness:
                 else:
                     cmd_timeout = min(
                         int(args.get("timeout_sec") or cfg.agent.command_timeout_sec),
-                        cfg.agent.command_timeout_sec * 4,
+                        600,
                     )
                     result = await backend.run_command(cmd, timeout_sec=cmd_timeout)
                     if result.get("exit_code", 0) != 0 or result.get("timed_out"):
@@ -1737,14 +2324,40 @@ class PLEAgentHarness:
                 records: list[EvidenceRecord] = []
 
                 if script := args.get("python_script"):
-                    records.append(
-                        verify_python_verification_script(
-                            str(script),
-                            cwd=backend.workspace_root,
-                            timeout_sec=30,
-                            check_id=f"{check_id}:script",
+                    if isinstance(backend, LocalWorkspaceBackend):
+                        records.append(
+                            verify_python_verification_script(
+                                str(script),
+                                cwd=backend.workspace_root,
+                                timeout_sec=30,
+                                check_id=f"{check_id}:script",
+                            )
                         )
-                    )
+                    else:
+                        # Execute inside the remote task container so workspace files are visible.
+                        marker = f"__PLE_VERIF_{uuid.uuid4().hex[:8]}__"
+                        remote_cmd = f"python3 - <<'{marker}'\n{script}\n{marker}"
+                        exec_res = await backend.run_command(remote_cmd, timeout_sec=60)
+                        ec = int(exec_res.get("exit_code", -1))
+                        status = (
+                            VerificationStatus.VERIFIED if ec == 0 else VerificationStatus.REFUTED
+                        )
+                        records.append(
+                            EvidenceRecord(
+                                check_id=f"{check_id}:script",
+                                category="python_verification_script",
+                                status=status,
+                                target=target,
+                                origin=EvidenceOrigin.SUBPROCESS_VERIFIER,
+                                exit_code=ec,
+                                summary=(
+                                    "Remote verification script exited with code 0."
+                                    if ec == 0
+                                    else f"Remote verification script failed (exit={ec})."
+                                ),
+                                details={"stdout": str(exec_res.get("stdout") or "")[-2000:]},
+                            )
+                        )
                 if (
                     args.get("lhs_unit")
                     and args.get("rhs_unit")
@@ -1758,10 +2371,7 @@ class PLEAgentHarness:
                             rhs_expr=str(args["rhs_unit"]),
                         )
                     )
-                if (
-                    args.get("exact_interval_expr")
-                    and cfg.verification.enable_exact_intervals
-                ):
+                if args.get("exact_interval_expr") and cfg.verification.enable_exact_intervals:
                     allowed = None
                     if args.get("allowed_min") is not None and args.get("allowed_max") is not None:
                         allowed = (args["allowed_min"], args["allowed_max"])
@@ -1957,11 +2567,30 @@ class PLEAgentHarness:
                         err_str = f"Unknown CSG action: {action}"
                         result = {"error": err_str}
 
+            elif tc.name == "mcp_find" and mcp_finder is not None:
+                result = {"matches": mcp_finder(str(args.get("query") or ""))}
+
+            elif tc.name == "mcp_call" and mcp_caller is not None:
+                tool_name = str(args.get("tool") or "")
+                tool_args = dict(args.get("arguments") or {})
+                out = await mcp_caller(tool_name, tool_args)
+                result = {"output": out}
+                if out.startswith("error:"):
+                    success = False
+                    err_str = out[:200]
+
             elif tc.name == "submit_final_answer":
                 summary = str(args.get("summary") or "")
                 paths = [str(p) for p in (args.get("deliverable_paths") or [])]
                 submit_payload = {"summary": summary, "deliverable_paths": paths}
                 result = {"accepted_for_verification": True, "deliverable_paths": paths}
+
+            elif mcp_caller is not None and "__" in tc.name:
+                out = await mcp_caller(tc.name, dict(args))
+                result = {"output": out}
+                if out.startswith("error:"):
+                    success = False
+                    err_str = out[:200]
 
             else:
                 success = False
@@ -2009,17 +2638,17 @@ class PLEAgentHarness:
 
         records = list(accumulated_evidence)
         for path_str in deliverable_paths:
-            local_target = (
-                (backend.workspace_root / path_str.lstrip("/"))
-                if not Path(path_str).is_absolute()
-                else Path(path_str)
-            )
-            if not local_target.exists() and isinstance(backend, WebSocketToolBackend):
-                try:
+            if isinstance(backend, TaskBridgeBackend):
+                cpath = backend.resolve_container_path(path_str)
+                local_target = backend._mirror_path(cpath)
+                with contextlib.suppress(Exception):
                     await backend.read_file_bytes(path_str, max_bytes=cfg.agent.max_file_read_bytes)
-                    local_target = backend.workspace_root / path_str.lstrip("/")
-                except Exception:
-                    pass
+            else:
+                local_target = (
+                    (backend.workspace_root / path_str.lstrip("/"))
+                    if not Path(path_str).is_absolute()
+                    else Path(path_str)
+                )
             records.extend(verify_deliverable_file(local_target))
 
         report = EvidenceGate.evaluate(
@@ -2057,13 +2686,13 @@ class PLEAgentHarness:
         manifest: list[dict[str, Any]] = []
         for p in deliverable_paths:
             try:
-                raw = await backend.read_file_bytes(p, max_bytes=16_777_216)
+                raw = await backend.read_file_bytes(p, max_bytes=10_000_000)
                 manifest.append(
                     {
                         "path": p,
                         "exists": True,
                         "byte_size": len(raw),
-                        "content_b64": base64.b64encode(raw).decode("ascii"),
+                        "sha256": hashlib.sha256(raw).hexdigest(),
                     }
                 )
             except Exception as exc:

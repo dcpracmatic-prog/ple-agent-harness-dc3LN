@@ -1,424 +1,242 @@
-"""Asynchronous WebSocket server for the PLE Agent Harness.
+"""Official PLE WebSocket server entrypoint backed by `taskbridge.py`.
 
-Requirements satisfied:
-- Binds to `0.0.0.0:$PORT` (startup < 120s; typically < 1s).
-- Handles up to 8 concurrent tasks via `asyncio.Semaphore`.
-- Parses and emits UTF-8 JSON frames with base64 file payload support.
-- Defensive error handling for malformed UTF-8/JSON, invalid base64, timeouts,
-  and unhandled exceptions so every task terminates cleanly with `done` or `error`.
+Speaks the `google-research/ple` WebSocket protocol (version 1):
+- Listens on `0.0.0.0:$PORT` via `taskbridge.run(solve)` (`max_size=16 MiB`,
+  `ping_interval=None`).
+- Runs tools inside the isolated task container via `TaskBridgeBackend`
+  (`exec`, `read_file`, `write_file`, `http` for MCP).
+- Connects to all `session.mcp_servers` using `taskbridge.MCPClient`
+  (Streamable HTTP) and registers either direct `<server>__<tool>` functions or
+  `mcp_find` + `mcp_call` when the tool catalog exceeds `DIRECT_MCP_CHARS`.
+- Streams progress via `session.log` and `session.usage`, handles `cancel`,
+  and returns `final_message` so `taskbridge` emits `{"type": "done", "final_message": ...}`.
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
-import logging
 import os
-import signal
+import re
 import sys
 import tempfile
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import websockets
-from websockets.asyncio.server import ServerConnection, serve
-
+import taskbridge
 from harness import (
-    EnvironmentBackend,
+    AGENT_TOOL_DECLARATIONS,
+    DIRECT_MCP_CHARS,
+    MAX_TOOLS,
+    MCP_CATALOG_TOOLS,
     HarnessConfig,
-    HarnessResult,
-    InputFilePayload,
-    LocalWorkspaceBackend,
     PLEAgentHarness,
+    TaskBridgeBackend,
     TaskRequest,
-    WebSocketToolBackend,
     load_harness_config,
 )
-from telemetry import ResourceHomeostasisMonitor, get_container_resource_profile
 
-logging.basicConfig(
-    level=os.environ.get("PLE_LOG_LEVEL", "INFO"),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logger = logging.getLogger("ple.serve")
+TOOL_RESULT_CHARS = 30_000
+_CONFIG_PATH: Path | None = None
+_RUN_ID: str | None = None
 
 
-# ------------------------------------------------------------------------------
-# PLE WebSocket Protocol Adapter (UTF-8 JSON + Base64)
-# ------------------------------------------------------------------------------
+def _unique_name(name: str, taken: dict[str, Any]) -> str:
+    candidate, n = name[:64], 1
+    while candidate in taken:
+        n += 1
+        candidate = f"{name[:63 - len(str(n))]}_{n}"
+    return candidate
 
 
-@dataclass(slots=True)
-class IncomingFrame:
-    msg_type: str
-    raw: dict[str, Any]
+class MCPServerWrapper(taskbridge.MCPClient):
+    """Streamable-HTTP MCP client wrapper for a task container MCP server."""
+
+    def __init__(self, session: taskbridge.Session, spec: dict[str, Any]) -> None:
+        super().__init__(session, str(spec["url"]), client="ple-evidence-harness")
+        self.name = str(spec.get("name") or "mcp")
+        self.tools: list[dict[str, Any]] = []
+
+    async def start(self) -> None:
+        await self.initialize()
+        self.tools = await self.list_tools()
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> str:
+        result = await self.call_tool(name, arguments)
+        parts: list[str] = []
+        content = result.get("content") if isinstance(result.get("content"), list) else []
+        for item in content:
+            kind = item.get("type") if isinstance(item, dict) else None
+            if kind == "text":
+                parts.append(str(item.get("text", "")))
+            elif kind == "resource":
+                parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+            elif kind == "resource_link":
+                parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+            else:
+                parts.append(f"[{kind or 'unknown'} content not shown]")
+        if not parts and result.get("structuredContent") is not None:
+            parts.append(json.dumps(result["structuredContent"]))
+        text = "\n".join(parts) or "(no content)"
+        return f"error: {text}" if result.get("isError") else text
 
 
-class PLEProtocolAdapter:
-    """Translates between wire JSON frames and normalized `TaskRequest` / `done` frames.
+class MCPRegistry:
+    """Discovers and dispatches all MCP tools attached to a PLE task session."""
 
-    Adjust field aliases here if the official `google-research/ple` evaluator
-    changes frame key names, without touching `harness.py` or `verifiers.py`.
-    """
+    def __init__(self, session: taskbridge.Session) -> None:
+        self.session = session
+        self.registry: dict[str, tuple[MCPServerWrapper, dict[str, Any]]] = {}
 
-    @staticmethod
-    def parse_frame(payload: str | bytes) -> IncomingFrame:
-        if isinstance(payload, bytes):
+    async def connect(self) -> tuple[list[dict[str, Any]], str]:
+        for spec in self.session.mcp_servers:
+            server = MCPServerWrapper(self.session, spec)
             try:
-                text = payload.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError(f"Frame is not valid UTF-8: {exc}") from exc
-        else:
-            text = payload
+                await server.start()
+            except (taskbridge.TaskError, taskbridge.MCPError, RuntimeError, ValueError) as exc:
+                await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+                continue
+            for t in server.tools:
+                raw_name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+                self.registry[_unique_name(raw_name, self.registry)] = (server, t)
+            await self.session.log(f"MCP server {server.name}: {len(server.tools)} tools")
 
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Malformed JSON frame: {exc}") from exc
+        if not self.registry:
+            return [], ""
 
-        if not isinstance(data, dict):
-            raise ValueError("JSON frame root must be an object.")
-
-        msg_type = str(data.get("type") or data.get("event") or "task").lower()
-        return IncomingFrame(msg_type=msg_type, raw=data)
-
-    @staticmethod
-    def to_task_request(frame: dict[str, Any]) -> TaskRequest:
-        task_id = str(frame.get("task_id") or frame.get("id") or f"task_{uuid.uuid4().hex[:8]}")
-        prompt = str(
-            frame.get("prompt")
-            or frame.get("instruction")
-            or frame.get("problem")
-            or frame.get("query")
-            or ""
-        ).strip()
-        if not prompt:
-            raise ValueError("Task frame missing non-empty `prompt` / `instruction`.")
-
-        raw_files = frame.get("files") or frame.get("input_files") or []
-        input_files: list[InputFilePayload] = []
-        if isinstance(raw_files, list):
-            for entry in raw_files:
-                if isinstance(entry, dict) and "path" in entry:
-                    b64 = entry.get("content_b64") or entry.get("content") or ""
-                    input_files.append(InputFilePayload(path=str(entry["path"]), content_b64=str(b64)))
-        elif isinstance(raw_files, dict):
-            for path_key, b64_val in raw_files.items():
-                input_files.append(InputFilePayload(path=str(path_key), content_b64=str(b64_val)))
-
-        deliverables = frame.get("expected_deliverables") or frame.get("deliverables") or []
-        if not isinstance(deliverables, list):
-            deliverables = [str(deliverables)]
-
-        timeout_raw = frame.get("timeout_sec") or frame.get("timeout")
-        timeout_sec = int(timeout_raw) if timeout_raw is not None else None
-
-        return TaskRequest(
-            task_id=task_id,
-            prompt=prompt,
-            workspace_dir=frame.get("workspace_dir") or frame.get("workdir"),
-            expected_deliverables=[str(p) for p in deliverables],
-            input_files=input_files,
-            timeout_sec=timeout_sec,
-            model_api=frame.get("model_api"),
-            model_api_base=frame.get("model_api_base"),
-            ablation_overrides=dict(frame.get("ablation_overrides") or {}),
-            mcp_servers=list(frame.get("mcp_servers") or []),
-            metadata=dict(frame.get("metadata") or {}),
-        )
-
-    @staticmethod
-    def build_done_frame(result: HarnessResult) -> str:
-        payload = {
-            "type": "done",
-            "task_id": result.task_id,
-            "run_id": result.run_id,
-            "status": result.status,
-            "summary": result.summary,
-            "verification": result.verification_report.to_dict(),
-            "deliverables": result.deliverables,
-            "telemetry": result.telemetry.to_dict(),
-            "error_category": result.error_category,
-            "error_message": result.error_message,
-        }
-        return json.dumps(payload, ensure_ascii=False)
-
-    @staticmethod
-    def build_error_frame(
-        *,
-        task_id: str | None,
-        code: str,
-        message: str,
-    ) -> str:
-        return json.dumps(
+        direct_defs = [
             {
-                "type": "error",
-                "task_id": task_id,
-                "error": {"code": code, "message": message},
-            },
-            ensure_ascii=False,
-        )
-
-
-# ------------------------------------------------------------------------------
-# WebSocket Server & Concurrency Manager
-# ------------------------------------------------------------------------------
-
-
-class PLEWebSocketServer:
-    """Concurrent WebSocket server supporting up to 8 simultaneous PLE tasks."""
-
-    def __init__(self, config: HarnessConfig, *, run_id: str | None = None) -> None:
-        self.config = config
-        self.run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
-        self.semaphore = asyncio.Semaphore(config.server.max_concurrent_tasks)
-        self.homeostasis = ResourceHomeostasisMonitor()
-        self._active_tasks: set[asyncio.Task[Any]] = set()
-        self._send_locks: dict[int, asyncio.Lock] = {}
-
-    async def _safe_send(self, ws: ServerConnection, text: str) -> None:
-        key = id(ws)
-        lock = self._send_locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            await ws.send(text)
-
-    async def handle_connection(self, ws: ServerConnection) -> None:
-        remote = ws.remote_address
-        logger.info("WebSocket client connected: %s", remote)
-        pending_rpc: dict[str, asyncio.Future[dict[str, Any]]] = {}
-
-        async def rpc_sender(op: str, params: dict[str, Any], *, timeout: int = 120) -> dict[str, Any]:
-            req_id = f"rpc_{uuid.uuid4().hex[:10]}"
-            fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-            pending_rpc[req_id] = fut
-            frame = json.dumps(
-                {"type": "tool_request", "request_id": req_id, "op": op, "params": params},
-                ensure_ascii=False,
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": (
+                    {k: v for k, v in (t.get("inputSchema") or {}).items() if k != "$schema"}
+                    or {"type": "object", "properties": {}}
+                ),
+            }
+            for name, (_, t) in self.registry.items()
+        ]
+        if (
+            len(json.dumps(direct_defs)) <= DIRECT_MCP_CHARS
+            and len(AGENT_TOOL_DECLARATIONS) + len(direct_defs) <= MAX_TOOLS
+        ):
+            return direct_defs, (
+                "MCP TOOLS: Task application tools are exposed directly as `<server>__<tool>`."
             )
-            await self._safe_send(ws, frame)
-            try:
-                return await asyncio.wait_for(fut, timeout=timeout)
-            finally:
-                pending_rpc.pop(req_id, None)
 
-        try:
-            async for raw_message in ws:
-                try:
-                    frame = PLEProtocolAdapter.parse_frame(raw_message)
-                except ValueError as exc:
-                    await self._safe_send(
-                        ws,
-                        PLEProtocolAdapter.build_error_frame(
-                            task_id=None, code="invalid_frame", message=str(exc)
-                        ),
-                    )
-                    continue
-
-                if frame.msg_type == "ping":
-                    await self._safe_send(ws, json.dumps({"type": "pong"}))
-                    continue
-
-                if frame.msg_type in ("tool_response", "rpc_response"):
-                    req_id = str(frame.raw.get("request_id") or "")
-                    fut = pending_rpc.get(req_id)
-                    if fut and not fut.done():
-                        if err := frame.raw.get("error"):
-                            fut.set_exception(RuntimeError(str(err)))
-                        else:
-                            fut.set_result(dict(frame.raw.get("result") or frame.raw))
-                    continue
-
-                if frame.msg_type in ("task", "start", "run_task"):
-                    if self.semaphore.locked() and not self.config.server.queue_excess_tasks:
-                        task_id_hint = frame.raw.get("task_id")
-                        await self._safe_send(
-                            ws,
-                            PLEProtocolAdapter.build_error_frame(
-                                task_id=str(task_id_hint) if task_id_hint else None,
-                                code="capacity_exceeded",
-                                message=(
-                                    f"Server busy: max {self.config.server.max_concurrent_tasks} "
-                                    "concurrent tasks active."
-                                ),
-                            ),
-                        )
-                        continue
-
-                    try:
-                        req = PLEProtocolAdapter.to_task_request(frame.raw)
-                    except ValueError as exc:
-                        await self._safe_send(
-                            ws,
-                            PLEProtocolAdapter.build_error_frame(
-                                task_id=str(frame.raw.get("task_id")) if frame.raw.get("task_id") else None,
-                                code="invalid_task_request",
-                                message=str(exc),
-                            ),
-                        )
-                        continue
-
-                    use_remote_rpc = bool(frame.raw.get("remote_tool_proxy", False))
-                    task = asyncio.create_task(
-                        self._run_task_with_guard(ws, req, use_remote_rpc, rpc_sender)
-                    )
-                    self._active_tasks.add(task)
-                    task.add_done_callback(self._active_tasks.discard)
-                    continue
-
-                await self._safe_send(
-                    ws,
-                    PLEProtocolAdapter.build_error_frame(
-                        task_id=None,
-                        code="unsupported_message_type",
-                        message=f"Unsupported message type: {frame.msg_type}",
-                    ),
-                )
-
-        except websockets.ConnectionClosed:
-            logger.info("WebSocket client disconnected: %s", remote)
-        finally:
-            for fut in pending_rpc.values():
-                if not fut.done():
-                    fut.cancel()
-            self._send_locks.pop(id(ws), None)
-
-    async def _run_task_with_guard(
-        self,
-        ws: ServerConnection,
-        request: TaskRequest,
-        use_remote_rpc: bool,
-        rpc_sender: Any,
-    ) -> None:
-        async with self.semaphore:
-            logger.info("Starting task_id=%s (run_id=%s)", request.task_id, self.run_id)
-            harness = PLEAgentHarness(self.config, run_id=self.run_id)
-            scratch_ctx: tempfile.TemporaryDirectory[str] | None = None
-
-            try:
-                backend: EnvironmentBackend
-                if use_remote_rpc:
-                    scratch_ctx = tempfile.TemporaryDirectory(prefix=f"ple_{request.task_id}_")
-                    backend = WebSocketToolBackend(
-                        local_scratch_dir=Path(scratch_ctx.name),
-                        rpc_sender=rpc_sender,
-                        rpc_timeout_sec=self.config.agent.command_timeout_sec,
-                    )
-                else:
-                    if request.workspace_dir:
-                        ws_path = Path(request.workspace_dir)
-                    else:
-                        scratch_ctx = tempfile.TemporaryDirectory(prefix=f"ple_{request.task_id}_")
-                        ws_path = Path(scratch_ctx.name)
-                    backend = LocalWorkspaceBackend(
-                        ws_path,
-                        max_output_chars=self.config.agent.max_command_output_chars,
-                        allow_external_network=self.config.agent.allow_external_network,
-                    )
-
-                hard_limit = request.timeout_sec or self.config.agent.task_timeout_sec
-                result = await asyncio.wait_for(
-                    harness.run_task(request, backend),
-                    timeout=hard_limit,
-                )
-                await self._safe_send(ws, PLEProtocolAdapter.build_done_frame(result))
-                homeo = self.homeostasis.update(result.telemetry.wall_time_sec)
-                logger.info(
-                    "Finished task_id=%s status=%s verification=%s regime=%s term_u=%.3f pacing=%s cost=$%.4f",
-                    result.task_id,
-                    result.status,
-                    result.verification_report.overall_status.value,
-                    result.telemetry.observer_regime,
-                    homeo["term_u"],
-                    homeo["pacing_mode"],
-                    result.telemetry.estimated_cost_usd,
-                )
-            except TimeoutError:
-                await self._safe_send(
-                    ws,
-                    PLEProtocolAdapter.build_error_frame(
-                        task_id=request.task_id,
-                        code="task_hard_timeout",
-                        message="Task exceeded hard WebSocket execution timeout.",
-                    ),
-                )
-            except websockets.ConnectionClosed:
-                logger.warning("Connection closed before sending `done` for task_id=%s", request.task_id)
-            except Exception as exc:
-                logger.exception("Unhandled error for task_id=%s", request.task_id)
-                try:
-                    await self._safe_send(
-                        ws,
-                        PLEProtocolAdapter.build_error_frame(
-                            task_id=request.task_id,
-                            code="internal_harness_error",
-                            message=f"{type(exc).__name__}: {exc}",
-                        ),
-                    )
-                except websockets.ConnectionClosed:
-                    pass
-            finally:
-                if scratch_ctx is not None:
-                    scratch_ctx.cleanup()
-
-
-async def run_server(config: HarnessConfig, *, run_id: str | None = None) -> None:
-    profile = get_container_resource_profile()
-    effective_max_msg = min(
-        config.server.max_message_bytes,
-        int(profile.get("recommended_max_message_bytes") or config.server.max_message_bytes),
-    )
-    server_app = PLEWebSocketServer(config, run_id=run_id)
-    stop_event = asyncio.Event()
-
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
-
-    async with serve(
-        server_app.handle_connection,
-        config.server.host,
-        config.server.port,
-        max_size=effective_max_msg,
-        ping_interval=30,
-        ping_timeout=30,
-    ):
-        logger.info(
-            "PLE Agent Harness listening on ws://%s:%d (max_concurrent=%d, model=%s, ablation=%s, cpus=%s, avail_mb=%s)",
-            config.server.host,
-            config.server.port,
-            config.server.max_concurrent_tasks,
-            config.model.model_api,
-            config.submission.ablation_tag,
-            profile.get("effective_cpus"),
-            profile.get("available_memory_mb"),
+        by_server: dict[str, list[str]] = {}
+        for name, (server, _) in self.registry.items():
+            by_server.setdefault(server.name, []).append(name)
+        catalog = "\n".join(f"- {s}: {', '.join(names)}" for s, names in by_server.items())
+        return list(MCP_CATALOG_TOOLS), (
+            "MCP TOOLS: Call `mcp_find` to inspect parameters of any tool below, then `mcp_call`:\n"
+            + catalog
         )
-        await stop_event.wait()
+
+    def find_mcp(self, query: str) -> str:
+        words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+        def score(item: tuple[str, tuple[MCPServerWrapper, dict[str, Any]]]) -> int:
+            name, (_, t) = item
+            text = f"{name} {t.get('description') or ''}".lower()
+            return (
+                (query == name) * 100
+                + sum(w in name.lower() for w in words) * 3
+                + sum(w in text for w in words)
+            )
+
+        best = [
+            item
+            for item in sorted(self.registry.items(), key=score, reverse=True)[:8]
+            if score(item) > 0
+        ]
+        if not best:
+            return f"no tool matches {query!r}"
+        found = [
+            f"{name}: {(t.get('description') or '')[:400]}\nparameters: "
+            f"{json.dumps(t.get('inputSchema') or {})}"
+            for name, (_, t) in best
+        ]
+        while len(found) > 1 and len("\n\n".join(found)) > TOOL_RESULT_CHARS:
+            found.pop()
+        return "\n\n".join(found)
+
+    async def call_mcp(self, name: str, arguments: dict[str, Any]) -> str:
+        entry = self.registry.get(name)
+        if entry is None:
+            return f"error: unknown MCP tool {name!r}"
+        server, spec = entry
+        try:
+            return await server.call(spec["name"], arguments)
+        except (taskbridge.TaskError, taskbridge.MCPError, RuntimeError, ValueError) as exc:
+            return f"error: {exc}"
+
+
+async def solve(session: taskbridge.Session) -> str:
+    """Execute one PLE task session over official `taskbridge.Session`."""
+    cfg: HarnessConfig = load_harness_config(_CONFIG_PATH)
+    run_id = _RUN_ID or f"run_{uuid.uuid4().hex[:10]}"
+    task_id = str(session.task.get("session") or f"task_{uuid.uuid4().hex[:8]}")
+
+    print(
+        f"task: session={task_id} workdir={session.workdir} "
+        f"model={cfg.model.model_name} mcp={len(session.mcp_servers)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    mcp_registry = MCPRegistry(session)
+    mcp_tools, mcp_note = await mcp_registry.connect()
+
+    budget_raw = session.limits.get("agent_timeout_sec")
+    timeout_sec = int(budget_raw) if isinstance(budget_raw, (int, float)) and budget_raw > 0 else None
+
+    request = TaskRequest(
+        task_id=task_id,
+        prompt=session.instruction,
+        workspace_dir=session.workdir,
+        timeout_sec=timeout_sec,
+        model_api=cfg.model.model_api,
+        mcp_servers=list(session.mcp_servers),
+        metadata={"protocol": session.task.get("protocol"), "limits": session.limits},
+    )
+
+    def update_session_summary(text: str) -> None:
+        if text:
+            session.final_message = text
+
+    harness = PLEAgentHarness(cfg, run_id=run_id)
+    with tempfile.TemporaryDirectory(prefix=f"ple_{task_id[:16]}_") as scratch_dir:
+        backend = TaskBridgeBackend(session, local_scratch_dir=Path(scratch_dir))
+        result = await harness.run_task(
+            request,
+            backend,
+            mcp_tools=mcp_tools,
+            mcp_caller=mcp_registry.call_mcp if mcp_registry.registry else None,
+            mcp_finder=mcp_registry.find_mcp if mcp_registry.registry else None,
+            mcp_prompt_note=mcp_note,
+            on_log=session.log,
+            on_usage=session.usage,
+            on_progress_summary=update_session_summary,
+            cancel_event=session.cancelled,
+        )
+
+    session.final_message = result.summary
+    return result.summary
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _CONFIG_PATH, _RUN_ID
     parser = argparse.ArgumentParser(description="PLE Agent Harness WebSocket Server")
     parser.add_argument("--config", type=Path, default=None, help="Path to submission.yaml")
-    parser.add_argument("--host", type=str, default=None, help="Override bind host")
     parser.add_argument("--port", type=int, default=None, help="Override bind port")
-    parser.add_argument("--run-id", type=str, default=None, help="Experiment run_id for telemetry")
+    parser.add_argument("--run-id", type=str, default=None, help="Telemetry run_id")
     args = parser.parse_args(argv)
 
-    cfg = load_harness_config(args.config)
-    if args.host:
-        cfg.server.host = args.host
-    if args.port:
-        cfg.server.port = args.port
-
-    try:
-        asyncio.run(run_server(cfg, run_id=args.run_id))
-    except KeyboardInterrupt:
-        pass
+    _CONFIG_PATH = args.config
+    _RUN_ID = args.run_id
+    port = args.port or int(os.environ.get("PORT", 8080))
+    taskbridge.run(solve, port=port)
     return 0
 
 
